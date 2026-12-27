@@ -92,7 +92,9 @@ pub fn resolve_all_buffers_with(doc: Document, glb_bin: [u8], limits: Limits) ->
     let total: u64 = 0
     for i in 0..doc.buffers.len() {
         let buf = doc.buffers[i]
-        let loaded: Vec<u8> = if buf.uri is .Some(uri) {
+        let loaded: Vec<u8> = if is_meshopt_fallback_buffer(buf) && (i != 0 || glb_bin.len() == 0) {
+            alloc_meshopt_fallback_buffer(buf, i, limits)?
+        } else if buf.uri is .Some(uri) {
             if is_data_uri(uri) {
                 resolve_inline_buffer_uri(buf, uri, i, limits)?
             } else {
@@ -112,7 +114,7 @@ pub fn resolve_all_buffers_with(doc: Document, glb_bin: [u8], limits: Limits) ->
         total = check_cum_buffer_bytes(total, loaded.len(), limits, i)?
         out.push(loaded)
     }
-    out
+    decompress_meshopt_buffers(doc, move out, limits)?
 }
 
 // Resolve an image across bufferViews, data: URIs, or external URIs via ResourceLoader.

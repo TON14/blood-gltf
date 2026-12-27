@@ -1,6 +1,9 @@
 Package {
     name: "gltf"
-    version: "0.5.0"
+    version: "0.6.0"
+    deps: [
+        Dep { name: "meshopt", source: .Git { url: "https://github.com/TON14/blood-meshopt.git", tag: "v0.1.0" } }
+    ]
     caps: []
     test_caps: [.Fs]
 }

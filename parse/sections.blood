@@ -366,11 +366,11 @@ fn parse_buffer_views(root: std.json.Cursor, limits: Limits) -> Vec<BufferView> 
         let meshopt: Option<MeshoptCompression> = .None
         if opt_extensions_obj(item, limits)? is .Some(ec) {
             let mo_ext = ec.opt_field("EXT_meshopt_compression") catch { b => fail wrap_json_bad(b) }
-            let mo_opt = if mo_ext is .Some(_) {
-                mo_ext
-            } else {
-                ec.opt_field("KHR_meshopt_compression") catch { b => fail wrap_json_bad(b) }
+            let mo_khr = ec.opt_field("KHR_meshopt_compression") catch { b => fail wrap_json_bad(b) }
+            if mo_ext is .Some(_) && mo_khr is .Some(_) {
+                fail Error.new(.InvalidValue, "bufferView cannot specify both EXT_meshopt_compression and KHR_meshopt_compression", item.offset())
             }
+            let mo_opt = if mo_ext is .Some(_) { mo_ext } else { mo_khr }
             if mo_opt is .Some(moc) {
                 require_object(moc, "meshopt_compression must be an object")?
                 check_unique_keys(moc, limits)?

@@ -1,0 +1,12 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "meshopt"
+      url: "https://github.com/TON14/blood-meshopt.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "4c2e1ec4abe87f9601bf1e3df6efdf038212b8a5"
+      hash: "blake3:27e5306845b355884b3d1b0c7e1c72756d6c72d4987306b12a198352e89adb31"
+    }
+  ]
+}

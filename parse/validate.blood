@@ -540,55 +540,79 @@ fn check_camera(cam: Camera, id: u64) fails { Error } {
     }
 }
 
-fn check_meshopt(mo: MeshoptCompression, buffers: [Buffer], id: u64) fails { Error } {
+priv fn bv_has_ext_meshopt(bv: BufferView) -> bool {
+    let .Some(ej) = bv.extensions_json else { return false }
+    let cur = std.json.Cursor.new(std.bytes.of_str(ej).view_of())
+    let opt = cur.opt_field("EXT_meshopt_compression") catch {
+        std.json.Bad { .. } => return false,
+    }
+    opt is .Some(_)
+}
+
+fn check_meshopt(mo: MeshoptCompression, bv_byte_length: u64, bv_byte_stride: Option<u64>, is_ext: bool, buffers: [Buffer], id: u64) fails { Error } {
     if mo.buffer >= buffers.len() {
-        fail Error.new(.OutOfBounds, "EXT_meshopt_compression.buffer out of bounds", mo.buffer)
+        fail Error.new(.OutOfBounds, "meshopt.buffer out of bounds", mo.buffer)
+    }
+    if is_meshopt_fallback_buffer(buffers[mo.buffer]) {
+        fail Error.new(.InvalidValue, "meshopt compressed source cannot reference a fallback buffer", id)
     }
     if mo.count == 0 {
-        fail Error.new(.InvalidValue, "EXT_meshopt_compression.count must be > 0", id)
+        fail Error.new(.InvalidValue, "meshopt.count must be > 0", id)
     }
     if mo.byte_length == 0 {
-        fail Error.new(.InvalidValue, "EXT_meshopt_compression.byteLength must be > 0", id)
+        fail Error.new(.InvalidValue, "meshopt.byteLength must be > 0", id)
     }
     if mo.byte_stride < 1 || mo.byte_stride > 256 {
-        fail Error.new(.InvalidValue, "EXT_meshopt_compression.byteStride out of range", id)
+        fail Error.new(.InvalidValue, "meshopt.byteStride out of range", id)
+    }
+    if bv_byte_stride is .Some(bvs) && bvs != mo.byte_stride {
+        fail Error.new(.InvalidValue, "bufferView.byteStride must equal meshopt.byteStride", id)
+    }
+    let .Some(expected_len) = checked_mul(mo.count, mo.byte_stride) else {
+        fail Error.new(.BufferOverflow, "meshopt count * byteStride overflows u64", id)
+    }
+    if expected_len != bv_byte_length {
+        fail Error.new(.InvalidValue, "bufferView.byteLength must equal meshopt count * byteStride", id)
     }
     match mo.mode {
         "ATTRIBUTES" => {
             if (mo.byte_stride % 4) != 0 {
-                fail Error.new(.InvalidValue, "EXT_meshopt_compression ATTRIBUTES byteStride must be multiple of 4", id)
+                fail Error.new(.InvalidValue, "meshopt ATTRIBUTES byteStride must be multiple of 4", id)
             }
         },
         "TRIANGLES" => {
             if mo.byte_stride != 2 && mo.byte_stride != 4 {
-                fail Error.new(.InvalidValue, "EXT_meshopt_compression TRIANGLES byteStride must be 2 or 4", id)
+                fail Error.new(.InvalidValue, "meshopt TRIANGLES byteStride must be 2 or 4", id)
+            }
+            if (mo.count % 3) != 0 {
+                fail Error.new(.InvalidValue, "meshopt TRIANGLES count must be divisible by 3", id)
             }
         },
         "INDICES" => {
             if mo.byte_stride != 2 && mo.byte_stride != 4 {
-                fail Error.new(.InvalidValue, "EXT_meshopt_compression INDICES byteStride must be 2 or 4", id)
+                fail Error.new(.InvalidValue, "meshopt INDICES byteStride must be 2 or 4", id)
             }
         },
-        _ => fail Error.new(.InvalidValue, "unsupported EXT_meshopt_compression.mode", id),
+        _ => fail Error.new(.InvalidValue, "unsupported meshopt.mode", id),
     }
     if mo.filter is .Some(f) {
         let valid_filter = match f {
             "NONE" => true,
-            "OCTAHEDRAL" => mo.mode == "ATTRIBUTES",
-            "QUATERNION" => mo.mode == "ATTRIBUTES",
-            "EXPONENTIAL" => mo.mode == "ATTRIBUTES",
-            "COLOR" => mo.mode == "ATTRIBUTES",
+            "OCTAHEDRAL" => mo.mode == "ATTRIBUTES" && (mo.byte_stride == 4 || mo.byte_stride == 8),
+            "QUATERNION" => mo.mode == "ATTRIBUTES" && mo.byte_stride == 8,
+            "EXPONENTIAL" => mo.mode == "ATTRIBUTES" && (mo.byte_stride % 4) == 0,
+            "COLOR" => !is_ext && mo.mode == "ATTRIBUTES" && (mo.byte_stride == 4 || mo.byte_stride == 8),
             _ => false,
         }
         if !valid_filter {
-            fail Error.new(.InvalidValue, "invalid EXT_meshopt_compression.filter", id)
+            fail Error.new(.InvalidValue, "invalid meshopt.filter", id)
         }
     }
     let .Some(mo_end) = checked_add(mo.byte_offset, mo.byte_length) else {
-        fail Error.new(.BufferOverflow, "EXT_meshopt_compression range overflows u64", id)
+        fail Error.new(.BufferOverflow, "meshopt range overflows u64", id)
     }
     if mo_end > buffers[mo.buffer].byte_length {
-        fail Error.new(.BufferOverflow, "EXT_meshopt_compression exceeds buffer.byteLength", id)
+        fail Error.new(.BufferOverflow, "meshopt exceeds buffer.byteLength", id)
     }
 }
 
@@ -602,6 +626,9 @@ fn validate_buffer_meshopt_fallback(buf: Buffer, id: u64) fails { Error } {
     let e_opt = cur.opt_field("EXT_meshopt_compression") catch { b => fail wrap_json_bad(b) }
     if e_opt is .Some(ec) {
         let _ = ec.bool_or("fallback", false) catch { b => fail Error.new(.TypeMismatch, b.format(), id) }
+    }
+    if k_opt is .Some(_) && e_opt is .Some(_) {
+        fail Error.new(.InvalidValue, "buffer cannot specify both EXT_meshopt_compression and KHR_meshopt_compression", id)
     }
 }
 
@@ -1488,6 +1515,12 @@ pub fn validate_with_limits(doc: Document, bin_len: Option<u64>, limits: Limits)
         }
         validate_raw_ext_extras_in(buf.extensions_json, buf.extras_json, .Buffer, used_set, limits, i)?
         validate_buffer_meshopt_fallback(buf, i)?
+        if buf.uri is .None && is_meshopt_fallback_buffer(buf) {
+            let is_glb_bin0 = (bin_len is .Some(actual_bin_len)) && i == 0 && actual_bin_len > 0
+            if !is_glb_bin0 && !req_set.contains("KHR_meshopt_compression") && !req_set.contains("EXT_meshopt_compression") {
+                fail Error.new(.UnsupportedExtension, "URI-less meshopt fallback buffer requires meshopt extension in extensionsRequired", i)
+            }
+        }
     }
 
     for i in 0..doc.buffer_views.len() {
@@ -1529,13 +1562,17 @@ pub fn validate_with_limits(doc: Document, bin_len: Option<u64>, limits: Limits)
             if !used_set.contains("EXT_meshopt_compression") && !used_set.contains("KHR_meshopt_compression") {
                 fail Error.new(.UnsupportedExtension, "bufferView.meshopt requires EXT_meshopt_compression or KHR_meshopt_compression in extensionsUsed", i)
             }
-            check_meshopt(mo, doc.buffers.view_of(), i)?
+            let is_ext = bv_has_ext_meshopt(bv)
+            check_meshopt(mo, bv.byte_length, bv.byte_stride, is_ext, doc.buffers.view_of(), i)?
         }
         validate_raw_ext_extras_in(bv.extensions_json, bv.extras_json, .BufferView, used_set, limits, i)?
         if bv.buffer >= doc.buffers.len() {
             fail Error.new(.OutOfBounds, "bufferView.buffer index out of bounds", bv.buffer)
         }
         let buf = doc.buffers[bv.buffer]
+        if bv.meshopt is .None && is_meshopt_fallback_buffer(buf) {
+            fail Error.new(.InvalidValue, "non-meshopt bufferView cannot reference a meshopt fallback buffer", i)
+        }
         let .Some(end) = checked_add(bv.byte_offset, bv.byte_length) else {
             fail Error.new(.BufferOverflow, "bufferView offset + length overflows u64", i)
         }
@@ -1543,10 +1580,12 @@ pub fn validate_with_limits(doc: Document, bin_len: Option<u64>, limits: Limits)
             fail Error.new(.BufferOverflow, "bufferView exceeds buffer.byteLength", i)
         }
     }
+    check_meshopt_overlaps(doc)?
 
     if bin_len is .Some(actual_bin_len) {
         if doc.buffers.len() > 0 && doc.buffers[0].uri is .None {
-            if doc.buffers[0].byte_length > actual_bin_len {
+            let allow_fb0 = actual_bin_len == 0 && is_meshopt_fallback_buffer(doc.buffers[0])
+            if !allow_fb0 && doc.buffers[0].byte_length > actual_bin_len {
                 fail Error.new(.Truncated, "glb buffer[0].byteLength exceeds BIN chunk size", doc.buffers[0].byte_length)
             }
         }

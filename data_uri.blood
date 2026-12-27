@@ -111,9 +111,12 @@ fn check_cum_buffer_bytes(total: u64, added: u64, limits: Limits, idx: u64) -> u
 fn resolve_glb_buffer0(buf: Buffer, glb_bin: [u8], buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
     if buffer_index != 0 {
         if is_meshopt_fallback_buffer(buf) {
-            fail Error.new(.UnsupportedExtension, "meshopt fallback buffer requires external decoder", buffer_index)
+            fail Error.new(.UnsupportedExtension, "meshopt fallback buffer requires resolve_all_buffers or resolve_all_buffers_with", buffer_index)
         }
         fail Error.new(.MissingField, "non-zero buffer without URI is not supported", buffer_index)
+    }
+    if is_meshopt_fallback_buffer(buf) && glb_bin.len() == 0 {
+        fail Error.new(.UnsupportedExtension, "meshopt fallback buffer requires resolve_all_buffers or resolve_all_buffers_with", buffer_index)
     }
     if buf.byte_length > limits.max_bin_bytes || glb_bin.len() > limits.max_bin_bytes {
         fail Error.new(.LimitExceeded, "GLB BIN buffer exceeds max_bin_bytes", buffer_index)
@@ -122,6 +125,197 @@ fn resolve_glb_buffer0(buf: Buffer, glb_bin: [u8], buffer_index: u64, limits: Li
         fail Error.new(.Truncated, "GLB BIN chunk shorter than buffer[0].byteLength", buffer_index)
     }
     copy_bytes_vec(glb_bin[0..buf.byte_length])
+}
+
+@derive(Copy, Eq)
+priv struct MoInterval {
+    buf: u64
+    start: u64
+    end: u64
+    is_dst: bool
+    bv_idx: u64
+}
+
+priv fn interval_less(a: MoInterval, b: MoInterval) -> bool {
+    if a.buf != b.buf { return a.buf < b.buf }
+    if a.start != b.start { return a.start < b.start }
+    if a.end != b.end { return a.end < b.end }
+    // Order src (false) before dst (true) when start ties.
+    !a.is_dst && b.is_dst
+}
+
+priv fn sift_down_interval(mut xs: [MoInterval], root: u64, end: u64) {
+    let cur = root
+    while true {
+        let left = cur * 2 + 1
+        if left >= end { return }
+        let swap = cur
+        if interval_less(xs[swap], xs[left]) { swap = left }
+        let right = left + 1
+        if right < end && interval_less(xs[swap], xs[right]) { swap = right }
+        if swap == cur { return }
+        let tmp = xs[cur]
+        xs[cur] = xs[swap]
+        xs[swap] = tmp
+        cur = swap
+    }
+}
+
+priv fn sort_intervals(mut xs: [MoInterval]) {
+    let n = xs.len()
+    if n < 2 { return }
+    let i = n / 2
+    while i > 0 {
+        i -= 1
+        sift_down_interval(mut xs, i, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = xs[0]
+        xs[0] = xs[end]
+        xs[end] = tmp
+        sift_down_interval(mut xs, 0, end)
+    }
+}
+
+// Reject overlapping meshopt destination ranges and any destination range overlapping
+// any meshopt compressed source range in the same buffer (prevents cross-view corruption
+// and CPU amplification during decompression).
+priv fn check_meshopt_overlaps(doc: Document) fails { Error } {
+    let ranges: Vec<MoInterval> = []
+    for bv_idx in 0..doc.buffer_views.len() {
+        let bv = doc.buffer_views[bv_idx]
+        let .Some(mo) = bv.meshopt else { continue }
+        let .Some(dst_end) = checked_add(bv.byte_offset, bv.byte_length) else {
+            fail Error.new(.BufferOverflow, "meshopt destination offset + length overflows u64", bv_idx)
+        }
+        let .Some(src_end) = checked_add(mo.byte_offset, mo.byte_length) else {
+            fail Error.new(.BufferOverflow, "meshopt source offset + length overflows u64", bv_idx)
+        }
+        if bv.byte_length > 0 {
+            ranges.push(MoInterval { buf: bv.buffer, start: bv.byte_offset, end: dst_end, is_dst: true, bv_idx })
+        }
+        if mo.byte_length > 0 {
+            ranges.push(MoInterval { buf: mo.buffer, start: mo.byte_offset, end: src_end, is_dst: false, bv_idx })
+        }
+    }
+    if ranges.len() < 2 { return }
+    sort_intervals(mut ranges.view_of_mut())
+    let has_dst = false
+    let dst_buf: u64 = 0
+    let dst_end: u64 = 0
+    let has_src = false
+    let src_buf: u64 = 0
+    let src_end: u64 = 0
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if r.is_dst {
+            if has_dst && r.buf == dst_buf && r.start < dst_end {
+                fail Error.new(.InvalidValue, "overlapping meshopt destination bufferView ranges", r.bv_idx)
+            }
+            if has_src && r.buf == src_buf && r.start < src_end {
+                fail Error.new(.InvalidValue, "meshopt destination overlaps compressed source range", r.bv_idx)
+            }
+            if !has_dst || r.buf != dst_buf || r.end > dst_end {
+                has_dst = true
+                dst_buf = r.buf
+                dst_end = r.end
+            }
+        } else {
+            if has_dst && r.buf == dst_buf && r.start < dst_end {
+                fail Error.new(.InvalidValue, "meshopt compressed source overlaps destination range", r.bv_idx)
+            }
+            if !has_src || r.buf != src_buf || r.end > src_end {
+                has_src = true
+                src_buf = r.buf
+                src_end = r.end
+            }
+        }
+    }
+}
+
+priv fn alloc_meshopt_fallback_buffer(buf: Buffer, buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
+    if buf.byte_length > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "meshopt fallback buffer exceeds max_bin_bytes", buffer_index)
+    }
+    std.bytes.Bytes.zeroed(buf.byte_length).into_vec()
+}
+
+priv fn map_meshopt_error(err: meshopt.Error, bv_idx: u64) -> Error {
+    let kind: Error.Kind = match err.kind {
+        .BufferOverflow => .BufferOverflow,
+        .Truncated => .Truncated,
+        .UnsupportedVersion => .UnsupportedVersion,
+        _ => .InvalidValue,
+    }
+    Error.new(kind, "meshopt decode failed: ${err.message}", bv_idx)
+}
+
+// Decompress every bufferView declaring KHR_meshopt_compression or EXT_meshopt_compression
+// into its parent buffer using the pure-Blood `meshopt` decoder.
+pub fn decompress_meshopt_buffers(doc: Document, move buffers: Vec<Vec<u8>>, limits: Limits) -> Vec<Vec<u8>> fails { Error } {
+    check_meshopt_overlaps(doc)?
+    for bv_idx in 0..doc.buffer_views.len() {
+        let bv = doc.buffer_views[bv_idx]
+        let .Some(mo) = bv.meshopt else { continue }
+        if mo.count == 0 {
+            fail Error.new(.InvalidValue, "meshopt.count must be > 0", bv_idx)
+        }
+        if mo.byte_length == 0 {
+            fail Error.new(.InvalidValue, "meshopt.byteLength must be > 0", bv_idx)
+        }
+        if mo.buffer >= buffers.len() {
+            fail Error.new(.OutOfBounds, "meshopt source buffer out of bounds", bv_idx)
+        }
+        if mo.buffer < doc.buffers.len() && is_meshopt_fallback_buffer(doc.buffers[mo.buffer]) {
+            fail Error.new(.InvalidValue, "meshopt compressed source cannot reference a fallback buffer", bv_idx)
+        }
+        if bv.buffer >= buffers.len() {
+            fail Error.new(.OutOfBounds, "meshopt destination buffer out of bounds", bv_idx)
+        }
+        let .Some(expected_len) = checked_mul(mo.count, mo.byte_stride) else {
+            fail Error.new(.BufferOverflow, "meshopt count * byteStride overflows u64", bv_idx)
+        }
+        if expected_len != bv.byte_length {
+            fail Error.new(.InvalidValue, "bufferView.byteLength must equal meshopt count * byteStride", bv_idx)
+        }
+        if bv.byte_length > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "meshopt decoded bufferView exceeds max_bin_bytes", bv_idx)
+        }
+        let .Some(src_end) = checked_add(mo.byte_offset, mo.byte_length) else {
+            fail Error.new(.BufferOverflow, "meshopt source offset + length overflows u64", bv_idx)
+        }
+        if src_end > buffers[mo.buffer].len() {
+            fail Error.new(.Truncated, "meshopt source range exceeds buffer length", bv_idx)
+        }
+        let .Some(dst_end) = checked_add(bv.byte_offset, bv.byte_length) else {
+            fail Error.new(.BufferOverflow, "meshopt destination offset + length overflows u64", bv_idx)
+        }
+        if dst_end > buffers[bv.buffer].len() {
+            fail Error.new(.BufferOverflow, "meshopt destination range exceeds buffer length", bv_idx)
+        }
+        let mode = meshopt.parse_mode(mo.mode) catch { e => fail map_meshopt_error(e, bv_idx) }
+        let filter_name = mo.filter ?? "NONE"
+        let filter = meshopt.parse_filter(filter_name) catch { e => fail map_meshopt_error(e, bv_idx) }
+        let decoded = meshopt.decode_buffer_with_limit(
+            buffers[mo.buffer][mo.byte_offset..src_end],
+            mo.count,
+            mo.byte_stride,
+            mode,
+            filter,
+            limits.max_bin_bytes,
+        ) catch { e => fail map_meshopt_error(e, bv_idx) }
+        if decoded.len() != bv.byte_length {
+            fail Error.new(.InvalidValue, "meshopt decoded byte count does not match bufferView.byteLength", bv_idx)
+        }
+        let dst_off = bv.byte_offset
+        let dst_bi = bv.buffer
+        for k in 0..decoded.len() {
+            buffers[dst_bi][dst_off + k] = decoded[k]
+        }
+    }
+    buffers
 }
 
 fn resolve_inline_buffer_uri(buf: Buffer, uri: str, buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
@@ -163,16 +357,22 @@ pub fn resolve_buffer(doc: Document, glb_bin: [u8], buffer_index: u64, limits: L
     resolve_glb_buffer0(buf, glb_bin, buffer_index, limits)?
 }
 
-// Resolve every buffer declared in the document (GLB buffer 0 + any data: URI buffers).
+// Resolve every buffer declared in the document (GLB buffer 0, data: URI buffers,
+// and KHR/EXT_meshopt_compression fallback buffers decoded via `blood-meshopt`).
 pub fn resolve_all_buffers(doc: Document, glb_bin: [u8], limits: Limits) -> Vec<Vec<u8>> fails { Error } {
     let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(doc.buffers.len())
     let total: u64 = 0
     for i in 0..doc.buffers.len() {
-        let buf = resolve_buffer(doc, glb_bin, i, limits)?
-        total = check_cum_buffer_bytes(total, buf.len(), limits, i)?
-        out.push(buf)
+        let buf = doc.buffers[i]
+        let loaded = if is_meshopt_fallback_buffer(buf) && (i != 0 || glb_bin.len() == 0) {
+            alloc_meshopt_fallback_buffer(buf, i, limits)?
+        } else {
+            resolve_buffer(doc, glb_bin, i, limits)?
+        }
+        total = check_cum_buffer_bytes(total, loaded.len(), limits, i)?
+        out.push(loaded)
     }
-    out
+    decompress_meshopt_buffers(doc, move out, limits)?
 }
 
 fn check_image_for_resolve(doc: Document, image_index: u64) fails { Error } {
