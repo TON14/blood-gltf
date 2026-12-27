@@ -36,7 +36,7 @@ All 9 remaining diffs are cases where `blood-gltf` **rejects** inputs that `gltf
 ## Install
 
 ```sh
-blood pkg add github:<your-user>/blood-gltf@v0.5.0
+blood pkg add github:TON14/blood-gltf@v0.5.0
 ```
 
 ## Quick Start
@@ -99,4 +99,4 @@ let w = gltf.sample_weights(times, weights, .Step, target_count, t_sec)?
 
 ## License
 
-MIT
+The `blood-gltf` library source code is licensed under [MIT](LICENSE). Bundled test fixtures in `testdata/` originate from `KhronosGroup/glTF-Sample-Assets` and retain their original upstream licenses (CC0, CC-BY 4.0, SCEA Shared Source License 1.0, and trademark notices); see [testdata/NOTICE.md](testdata/NOTICE.md).
