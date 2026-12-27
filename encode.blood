@@ -95,6 +95,17 @@ fn path_name(p: AnimationPath) -> str {
     }
 }
 
+fn push_raw_ext_extras(mut out: std.bytes.Bytes, ext_json: Option<str>, extras_json: Option<str>) {
+    if ext_json is .Some(ej) {
+        push_key(mut out, "extensions", false)
+        out.push_str(ej)
+    }
+    if extras_json is .Some(xj) {
+        push_key(mut out, "extras", false)
+        out.push_str(xj)
+    }
+}
+
 fn push_texture_info(mut out: std.bytes.Bytes, ti: TextureInfo) {
     out.push_byte('{')
     push_key(mut out, "index", true)
@@ -103,6 +114,7 @@ fn push_texture_info(mut out: std.bytes.Bytes, ti: TextureInfo) {
         push_key(mut out, "texCoord", false)
         out.push_u64(ti.tex_coord)
     }
+    push_raw_ext_extras(mut out, ti.extensions_json, ti.extras_json)
     out.push_byte('}')
 }
 
@@ -136,6 +148,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
         push_key(mut out, "minVersion", false)
         std.json.push_str(mut out, mv)
     }
+    push_raw_ext_extras(mut out, doc.asset.extensions_json, doc.asset.extras_json)
     out.push_byte('}')
 
     if doc.extensions_used.len() > 0 {
@@ -178,6 +191,20 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if sc.nodes.len() > 0 {
                 push_key(mut out, "nodes", first)
                 push_u64_slice(mut out, sc.nodes.view_of())
+                first = false
+            }
+            if !first {
+                push_raw_ext_extras(mut out, sc.extensions_json, sc.extras_json)
+            } else if sc.extensions_json is .Some(ej) {
+                push_key(mut out, "extensions", true)
+                out.push_str(ej)
+                if sc.extras_json is .Some(xj) {
+                    push_key(mut out, "extras", false)
+                    out.push_str(xj)
+                }
+            } else if sc.extras_json is .Some(xj) {
+                push_key(mut out, "extras", true)
+                out.push_str(xj)
             }
             out.push_byte('}')
         }
@@ -269,6 +296,20 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if nd.weights.len() > 0 {
                 push_key(mut out, "weights", first)
                 push_f64_slice(mut out, nd.weights.view_of())?
+                first = false
+            }
+            if !first {
+                push_raw_ext_extras(mut out, nd.extensions_json, nd.extras_json)
+            } else if nd.extensions_json is .Some(ej) {
+                push_key(mut out, "extensions", true)
+                out.push_str(ej)
+                if nd.extras_json is .Some(xj) {
+                    push_key(mut out, "extras", false)
+                    out.push_str(xj)
+                }
+            } else if nd.extras_json is .Some(xj) {
+                push_key(mut out, "extras", true)
+                out.push_str(xj)
             }
             out.push_byte('}')
         }
@@ -317,6 +358,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                     }
                     out.push_byte(']')
                 }
+                push_raw_ext_extras(mut out, p.extensions_json, p.extras_json)
                 out.push_byte('}')
             }
             out.push_byte(']')
@@ -324,6 +366,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "weights", false)
                 push_f64_slice(mut out, mesh.weights.view_of())?
             }
+            push_raw_ext_extras(mut out, mesh.extensions_json, mesh.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -337,6 +380,11 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             let acc = doc.accessors[i]
             let first = true
             out.push_byte('{')
+            if acc.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
             if acc.buffer_view is .Some(bv) {
                 push_key(mut out, "bufferView", first)
                 out.push_u64(bv)
@@ -392,6 +440,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 out.push_byte('}')
                 out.push_byte('}')
             }
+            push_raw_ext_extras(mut out, acc.extensions_json, acc.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -404,7 +453,13 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if i > 0 { out.push_byte(',') }
             let bv = doc.buffer_views[i]
             out.push_byte('{')
-            push_key(mut out, "buffer", true)
+            if bv.name is .Some(nm) {
+                push_key(mut out, "name", true)
+                std.json.push_str(mut out, nm)
+                push_key(mut out, "buffer", false)
+            } else {
+                push_key(mut out, "buffer", true)
+            }
             out.push_u64(bv.buffer)
             if bv.byte_offset != 0 {
                 push_key(mut out, "byteOffset", false)
@@ -420,6 +475,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "target", false)
                 out.push_u64(tg)
             }
+            push_raw_ext_extras(mut out, bv.extensions_json, bv.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -432,12 +488,19 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if i > 0 { out.push_byte(',') }
             let buf = doc.buffers[i]
             out.push_byte('{')
-            push_key(mut out, "byteLength", true)
+            if buf.name is .Some(nm) {
+                push_key(mut out, "name", true)
+                std.json.push_str(mut out, nm)
+                push_key(mut out, "byteLength", false)
+            } else {
+                push_key(mut out, "byteLength", true)
+            }
             out.push_u64(buf.byte_length)
             if buf.uri is .Some(u) {
                 push_key(mut out, "uri", false)
                 std.json.push_str(mut out, u)
             }
+            push_raw_ext_extras(mut out, buf.extensions_json, buf.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -481,6 +544,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "metallicRoughnessTexture", false)
                 push_texture_info(mut out, ti)
             }
+            push_raw_ext_extras(mut out, mat.pbr.extensions_json, mat.pbr.extras_json)
             out.push_byte('}')
             if mat.normal_texture is .Some(nt) {
                 push_key(mut out, "normalTexture", false)
@@ -495,6 +559,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                     push_key(mut out, "scale", false)
                     push_f64(mut out, nt.scale)?
                 }
+                push_raw_ext_extras(mut out, nt.extensions_json, nt.extras_json)
                 out.push_byte('}')
             }
             if mat.occlusion_texture is .Some(ot) {
@@ -510,6 +575,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                     push_key(mut out, "strength", false)
                     push_f64(mut out, ot.strength)?
                 }
+                push_raw_ext_extras(mut out, ot.extensions_json, ot.extras_json)
                 out.push_byte('}')
             }
             if mat.emissive_texture is .Some(et) {
@@ -539,6 +605,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "doubleSided", false)
                 out.push_str("true")
             }
+            push_raw_ext_extras(mut out, mat.extensions_json, mat.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -575,6 +642,20 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if sm.wrap_t != 10497 {
                 push_key(mut out, "wrapT", first)
                 out.push_u64(sm.wrap_t)
+                first = false
+            }
+            if !first {
+                push_raw_ext_extras(mut out, sm.extensions_json, sm.extras_json)
+            } else if sm.extensions_json is .Some(ej) {
+                push_key(mut out, "extensions", true)
+                out.push_str(ej)
+                if sm.extras_json is .Some(xj) {
+                    push_key(mut out, "extras", false)
+                    out.push_str(xj)
+                }
+            } else if sm.extras_json is .Some(xj) {
+                push_key(mut out, "extras", true)
+                out.push_str(xj)
             }
             out.push_byte('}')
         }
@@ -607,6 +688,20 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if img.buffer_view is .Some(bv) {
                 push_key(mut out, "bufferView", first)
                 out.push_u64(bv)
+                first = false
+            }
+            if !first {
+                push_raw_ext_extras(mut out, img.extensions_json, img.extras_json)
+            } else if img.extensions_json is .Some(ej) {
+                push_key(mut out, "extensions", true)
+                out.push_str(ej)
+                if img.extras_json is .Some(xj) {
+                    push_key(mut out, "extras", false)
+                    out.push_str(xj)
+                }
+            } else if img.extras_json is .Some(xj) {
+                push_key(mut out, "extras", true)
+                out.push_str(xj)
             }
             out.push_byte('}')
         }
@@ -634,6 +729,20 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             if tx.source is .Some(src) {
                 push_key(mut out, "source", first)
                 out.push_u64(src)
+                first = false
+            }
+            if !first {
+                push_raw_ext_extras(mut out, tx.extensions_json, tx.extras_json)
+            } else if tx.extensions_json is .Some(ej) {
+                push_key(mut out, "extensions", true)
+                out.push_str(ej)
+                if tx.extras_json is .Some(xj) {
+                    push_key(mut out, "extras", false)
+                    out.push_str(xj)
+                }
+            } else if tx.extras_json is .Some(xj) {
+                push_key(mut out, "extras", true)
+                out.push_str(xj)
             }
             out.push_byte('}')
         }
@@ -691,6 +800,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                     out.push_byte('}')
                 },
             }
+            push_raw_ext_extras(mut out, cam.extensions_json, cam.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -721,6 +831,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             }
             push_key(mut out, "joints", first)
             push_u64_slice(mut out, sk.joints.view_of())
+            push_raw_ext_extras(mut out, sk.extensions_json, sk.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -778,11 +889,13 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 out.push_byte('}')
             }
             out.push_byte(']')
+            push_raw_ext_extras(mut out, an.extensions_json, an.extras_json)
             out.push_byte('}')
         }
         out.push_byte(']')
     }
 
+    push_raw_ext_extras(mut out, doc.extensions_json, doc.extras_json)
     out.push_byte('}')
     out.into_vec()
 }

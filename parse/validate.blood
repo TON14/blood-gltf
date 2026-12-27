@@ -1,0 +1,758 @@
+namespace gltf
+
+// Complete glTF 2.0 core & ratified KHR extension structural validator.
+// Runs identically from `parse`, `from_glb`, `encode_document`, and `encode_document_glb`
+// so manually constructed `Document`s cannot bypass invariants.
+
+fn detect_node_cycles(nodes: [Node]) fails { Error } {
+    let color: Vec<u8> = Vec.filled<u8>(nodes.len(), 0u8)
+    let stack_node: Vec<u64> = []
+    let stack_edge: Vec<u64> = []
+
+    for start in 0..nodes.len() {
+        if color[start] == 0u8 {
+            color[start] = 1u8
+            stack_node.push(start)
+            stack_edge.push(0)
+            while stack_node.len() > 0 {
+                let top = stack_node.len() - 1
+                let u = stack_node[top]
+                let e = stack_edge[top]
+                if e < nodes[u].children.len() {
+                    stack_edge[top] = e + 1
+                    let v = nodes[u].children[e]
+                    if v >= nodes.len() {
+                        fail Error.new(.OutOfBounds, "node.children index out of bounds", v)
+                    }
+                    if color[v] == 1u8 {
+                        fail Error.new(.NodeCycle, "cycle detected in node hierarchy", v)
+                    }
+                    if color[v] == 0u8 {
+                        color[v] = 1u8
+                        stack_node.push(v)
+                        stack_edge.push(0)
+                    }
+                } else {
+                    color[u] = 2u8
+                    let _ = stack_node.pop() ?? 0
+                    let _ = stack_edge.pop() ?? 0
+                }
+            }
+        }
+    }
+}
+
+fn check_texture_ref(ti: TextureInfo, tex_count: u64) fails { Error } {
+    if ti.index >= tex_count {
+        fail Error.new(.OutOfBounds, "material texture index out of bounds", ti.index)
+    }
+}
+
+fn check_unit_f64(v: f64, label: str, id: u64) fails { Error } {
+    if !is_finite_f64(v) || v < 0.0 || v > 1.0 {
+        fail Error.new(.InvalidValue, label.clone(), id)
+    }
+}
+
+fn check_span(bv: BufferView, byte_offset: u64, count: u64, elem_size: u64, stride: u64, id: u64, label: str) fails { Error } {
+    if count == 0 { return }
+    let .Some(step_span) = checked_mul(count - 1, stride) else {
+        fail Error.new(.BufferOverflow, label.clone(), id)
+    }
+    let .Some(payload) = checked_add(step_span, elem_size) else {
+        fail Error.new(.BufferOverflow, label.clone(), id)
+    }
+    let .Some(end) = checked_add(byte_offset, payload) else {
+        fail Error.new(.BufferOverflow, label.clone(), id)
+    }
+    if end > bv.byte_length {
+        fail Error.new(.BufferOverflow, label.clone(), id)
+    }
+}
+
+fn is_quantized_component(ct: ComponentType) -> bool {
+    match ct {
+        .Byte => true,
+        .UnsignedByte => true,
+        .Short => true,
+        .UnsignedShort => true,
+        .Float => true,
+        .UnsignedInt => false,
+    }
+}
+
+fn validate_raw_ext_extras(ext_json: Option<str>, extras_json: Option<str>, id: u64) fails { Error } {
+    if ext_json is .Some(ej) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(ej).view_of())
+        let kind = cur.kind() catch { b => fail wrap_json_bad(b) }
+        if kind != .Object {
+            fail Error.new(.InvalidJson, "extensions_json must be a single JSON object", id)
+        }
+        check_unique_keys(cur, Limits.default())?
+        let skip = cur
+        skip.skip_value() catch { b => fail wrap_json_bad(b) }
+        if !skip.at_end() {
+            fail Error.new(.InvalidJson, "trailing tokens in extensions_json", id)
+        }
+    }
+    if extras_json is .Some(xj) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(xj).view_of())
+        let skip = cur
+        skip.skip_value() catch { b => fail wrap_json_bad(b) }
+        if !skip.at_end() {
+            fail Error.new(.InvalidJson, "trailing tokens in extras_json", id)
+        }
+    }
+}
+
+fn validate_vertex_attribute_type(semantic: str, acc: Accessor, has_quant: bool, id: u64) fails { Error } {
+    if semantic == "POSITION" {
+        if acc.accessor_type != .Vec3 {
+            fail Error.new(.TypeMismatch, "POSITION attribute must be VEC3", id)
+        }
+        if !has_quant && acc.component_type != .Float {
+            fail Error.new(.TypeMismatch, "POSITION attribute must be FLOAT without KHR_mesh_quantization", id)
+        }
+        if has_quant && !is_quantized_component(acc.component_type) {
+            fail Error.new(.TypeMismatch, "POSITION attribute invalid componentType", id)
+        }
+    } else if semantic == "NORMAL" {
+        if acc.accessor_type != .Vec3 {
+            fail Error.new(.TypeMismatch, "NORMAL attribute must be VEC3", id)
+        }
+        if !has_quant && acc.component_type != .Float {
+            fail Error.new(.TypeMismatch, "NORMAL attribute must be FLOAT without KHR_mesh_quantization", id)
+        }
+        if has_quant && !is_quantized_component(acc.component_type) {
+            fail Error.new(.TypeMismatch, "NORMAL attribute invalid componentType", id)
+        }
+    } else if semantic == "TANGENT" {
+        if acc.accessor_type != .Vec4 {
+            fail Error.new(.TypeMismatch, "TANGENT attribute must be VEC4", id)
+        }
+        if !has_quant && acc.component_type != .Float {
+            fail Error.new(.TypeMismatch, "TANGENT attribute must be FLOAT without KHR_mesh_quantization", id)
+        }
+        if has_quant && !is_quantized_component(acc.component_type) {
+            fail Error.new(.TypeMismatch, "TANGENT attribute invalid componentType", id)
+        }
+    } else if semantic.starts_with("TEXCOORD_") {
+        if acc.accessor_type != .Vec2 {
+            fail Error.new(.TypeMismatch, "TEXCOORD_n attribute must be VEC2", id)
+        }
+        if !has_quant && acc.component_type != .Float && !(acc.normalized && (acc.component_type == .UnsignedByte || acc.component_type == .UnsignedShort)) {
+            fail Error.new(.TypeMismatch, "TEXCOORD_n must be FLOAT or normalized u8/u16", id)
+        }
+        if has_quant && !is_quantized_component(acc.component_type) {
+            fail Error.new(.TypeMismatch, "TEXCOORD_n invalid componentType", id)
+        }
+    } else if semantic.starts_with("COLOR_") {
+        if acc.accessor_type != .Vec3 && acc.accessor_type != .Vec4 {
+            fail Error.new(.TypeMismatch, "COLOR_n attribute must be VEC3 or VEC4", id)
+        }
+        if acc.component_type != .Float && !(acc.normalized && (acc.component_type == .UnsignedByte || acc.component_type == .UnsignedShort)) {
+            fail Error.new(.TypeMismatch, "COLOR_n must be FLOAT or normalized u8/u16", id)
+        }
+    } else if semantic.starts_with("JOINTS_") {
+        if acc.accessor_type != .Vec4 || acc.normalized || (acc.component_type != .UnsignedByte && acc.component_type != .UnsignedShort) {
+            fail Error.new(.TypeMismatch, "JOINTS_n attribute must be unnormalized VEC4 u8 or u16", id)
+        }
+    } else if semantic.starts_with("WEIGHTS_") {
+        if acc.accessor_type != .Vec4 {
+            fail Error.new(.TypeMismatch, "WEIGHTS_n attribute must be VEC4", id)
+        }
+        if acc.component_type != .Float && !(acc.normalized && (acc.component_type == .UnsignedByte || acc.component_type == .UnsignedShort)) {
+            fail Error.new(.TypeMismatch, "WEIGHTS_n must be FLOAT or normalized u8/u16", id)
+        }
+    }
+}
+
+pub fn validate(doc: Document, bin_len: Option<u64>) fails { Error } {
+    let .Some((ver_maj, ver_min)) = parse_gltf_version(doc.asset.version) else {
+        fail Error.new(.UnsupportedVersion, "only glTF 2.x assets are supported", 0)
+    }
+    if ver_maj != 2 {
+        fail Error.new(.UnsupportedVersion, "only glTF 2.x assets are supported", 0)
+    }
+    if doc.asset.min_version is .Some(mv) {
+        let .Some((mmaj, mmin)) = parse_gltf_version(mv) else {
+            fail Error.new(.UnsupportedVersion, "invalid asset.minVersion", 0)
+        }
+        if mmaj != 2 || mmin > ver_min {
+            fail Error.new(.UnsupportedVersion, "asset.minVersion exceeds asset.version", 0)
+        }
+    }
+
+    let has_quant = has_extension(doc, "KHR_mesh_quantization")
+    validate_raw_ext_extras(doc.extensions_json, doc.extras_json, 0)?
+    validate_raw_ext_extras(doc.asset.extensions_json, doc.asset.extras_json, 0)?
+
+    if doc.scene is .Some(s) {
+        if s >= doc.scenes.len() {
+            fail Error.new(.OutOfBounds, "default scene index out of bounds", s)
+        }
+    }
+
+    // Forest invariant: every node has at most one parent
+    let parent_seen: Vec<bool> = Vec.filled<bool>(doc.nodes.len(), false)
+    for i in 0..doc.nodes.len() {
+        for j in 0..doc.nodes[i].children.len() {
+            let child = doc.nodes[i].children[j]
+            if child >= doc.nodes.len() {
+                fail Error.new(.OutOfBounds, "node.children index out of bounds", child)
+            }
+            if parent_seen[child] {
+                fail Error.new(.InvalidValue, "node has multiple parents (scene graph must be a tree)", child)
+            }
+            parent_seen[child] = true
+        }
+    }
+    detect_node_cycles(doc.nodes.view_of())?
+
+    for i in 0..doc.scenes.len() {
+        let sc = doc.scenes[i]
+        let seen_root: Vec<bool> = Vec.filled<bool>(doc.nodes.len(), false)
+        for j in 0..sc.nodes.len() {
+            let n = sc.nodes[j]
+            if n >= doc.nodes.len() {
+                fail Error.new(.OutOfBounds, "scene node index out of bounds", n)
+            }
+            if seen_root[n] {
+                fail Error.new(.InvalidValue, "duplicate node in scene.nodes", n)
+            }
+            if parent_seen[n] {
+                fail Error.new(.InvalidValue, "scene.nodes must contain only root nodes", n)
+            }
+            seen_root[n] = true
+        }
+    }
+
+    for i in 0..doc.nodes.len() {
+        let node = doc.nodes[i]
+        if node.mesh is .Some(m) {
+            if m >= doc.meshes.len() {
+                fail Error.new(.OutOfBounds, "node.mesh index out of bounds", m)
+            }
+        }
+        if node.camera is .Some(cam) {
+            if cam >= doc.cameras.len() {
+                fail Error.new(.OutOfBounds, "node.camera index out of bounds", cam)
+            }
+        }
+        if node.skin is .Some(sk) {
+            if sk >= doc.skins.len() {
+                fail Error.new(.OutOfBounds, "node.skin index out of bounds", sk)
+            }
+            if node.mesh is .None {
+                fail Error.new(.InvalidValue, "node with skin must also specify mesh", i)
+            }
+        }
+        if node.light is .Some(li) {
+            if li >= doc.lights.len() {
+                fail Error.new(.OutOfBounds, "node.light index out of bounds", li)
+            }
+        }
+    }
+
+    for i in 0..doc.samplers.len() {
+        let sm = doc.samplers[i]
+        if sm.mag_filter is .Some(mf) {
+            if mf != 9728 && mf != 9729 {
+                fail Error.new(.InvalidValue, "unsupported sampler.magFilter", i)
+            }
+        }
+        if sm.min_filter is .Some(mf) {
+            if mf != 9728 && mf != 9729 && (mf < 9984 || mf > 9987) {
+                fail Error.new(.InvalidValue, "unsupported sampler.minFilter", i)
+            }
+        }
+        if sm.wrap_s != 33071 && sm.wrap_s != 33648 && sm.wrap_s != 10497 {
+            fail Error.new(.InvalidValue, "unsupported sampler.wrapS", i)
+        }
+        if sm.wrap_t != 33071 && sm.wrap_t != 33648 && sm.wrap_t != 10497 {
+            fail Error.new(.InvalidValue, "unsupported sampler.wrapT", i)
+        }
+    }
+
+    for i in 0..doc.textures.len() {
+        let tex = doc.textures[i]
+        if tex.sampler is .Some(s) {
+            if s >= doc.samplers.len() {
+                fail Error.new(.OutOfBounds, "texture.sampler index out of bounds", s)
+            }
+        }
+        if tex.source is .Some(img) {
+            if img >= doc.images.len() {
+                fail Error.new(.OutOfBounds, "texture.source image index out of bounds", img)
+            }
+        }
+        if tex.basisu_source is .Some(img) {
+            if img >= doc.images.len() {
+                fail Error.new(.OutOfBounds, "KHR_texture_basisu source image index out of bounds", img)
+            }
+        }
+    }
+
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
+        if img.buffer_view is .Some(bv_idx) {
+            if img.uri is .Some(_) {
+                fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", i)
+            }
+            let .Some(mt) = img.mime_type else {
+                fail Error.new(.MissingField, "image with bufferView must define mimeType", i)
+            }
+            if mt.len() == 0 {
+                fail Error.new(.InvalidValue, "image.mimeType cannot be empty", i)
+            }
+            if bv_idx >= doc.buffer_views.len() {
+                fail Error.new(.OutOfBounds, "image.bufferView index out of bounds", bv_idx)
+            }
+        } else if img.uri is .None {
+            fail Error.new(.MissingField, "image must specify either uri or bufferView", i)
+        }
+    }
+
+    let tex_count = doc.textures.len()
+    for i in 0..doc.materials.len() {
+        let mat = doc.materials[i]
+        for k in 0..4u64 { check_unit_f64(mat.pbr.base_color_factor[k], "baseColorFactor must be in [0, 1]", i)? }
+        check_unit_f64(mat.pbr.metallic_factor, "metallicFactor must be in [0, 1]", i)?
+        check_unit_f64(mat.pbr.roughness_factor, "roughnessFactor must be in [0, 1]", i)?
+        for k in 0..3u64 { check_unit_f64(mat.emissive_factor[k], "emissiveFactor must be in [0, 1]", i)? }
+        if !is_finite_f64(mat.alpha_cutoff) || mat.alpha_cutoff < 0.0 {
+            fail Error.new(.InvalidValue, "material.alphaCutoff must be finite and >= 0", i)
+        }
+        if mat.pbr.base_color_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        if mat.pbr.metallic_roughness_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        if mat.normal_texture is .Some(ni) {
+            if ni.index >= tex_count { fail Error.new(.OutOfBounds, "normalTexture index out of bounds", ni.index) }
+        }
+        if mat.occlusion_texture is .Some(oi) {
+            if oi.index >= tex_count { fail Error.new(.OutOfBounds, "occlusionTexture index out of bounds", oi.index) }
+            check_unit_f64(oi.strength, "occlusionTexture.strength must be in [0, 1]", i)?
+        }
+        if mat.emissive_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        if mat.ext.clearcoat is .Some(cc) {
+            check_unit_f64(cc.factor, "clearcoatFactor must be in [0, 1]", i)?
+            check_unit_f64(cc.roughness_factor, "clearcoatRoughnessFactor must be in [0, 1]", i)?
+            if cc.texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+            if cc.roughness_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+            if cc.normal_texture is .Some(ni) {
+                if ni.index >= tex_count { fail Error.new(.OutOfBounds, "clearcoatNormalTexture index out of bounds", ni.index) }
+            }
+        }
+        if mat.ext.sheen is .Some(sh) {
+            for k in 0..3u64 { check_unit_f64(sh.color_factor[k], "sheenColorFactor must be in [0, 1]", i)? }
+            check_unit_f64(sh.roughness_factor, "sheenRoughnessFactor must be in [0, 1]", i)?
+            if sh.color_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+            if sh.roughness_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        }
+        if mat.ext.specular is .Some(sp) {
+            check_unit_f64(sp.factor, "specularFactor must be in [0, 1]", i)?
+            if sp.texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+            if sp.color_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        }
+        if mat.ext.transmission is .Some(tr) {
+            check_unit_f64(tr.factor, "transmissionFactor must be in [0, 1]", i)?
+            if tr.texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        }
+        if mat.ext.volume is .Some(vl) {
+            if !is_finite_f64(vl.thickness_factor) || vl.thickness_factor < 0.0 {
+                fail Error.new(.InvalidValue, "thicknessFactor must be finite and >= 0", i)
+            }
+            for k in 0..3u64 { check_unit_f64(vl.attenuation_color[k], "attenuationColor must be in [0, 1]", i)? }
+            if vl.thickness_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        }
+        if mat.ext.iridescence is .Some(ir) {
+            check_unit_f64(ir.factor, "iridescenceFactor must be in [0, 1]", i)?
+            if !is_finite_f64(ir.ior) || ir.ior < 1.0 || ir.thickness_min < 0.0 || ir.thickness_max < ir.thickness_min {
+                fail Error.new(.InvalidValue, "invalid iridescence parameters", i)
+            }
+            if ir.texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+            if ir.thickness_texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        }
+        if mat.ext.anisotropy is .Some(an) {
+            check_unit_f64(an.strength, "anisotropyStrength must be in [0, 1]", i)?
+            if !is_finite_f64(an.rotation) {
+                fail Error.new(.InvalidValue, "anisotropyRotation must be finite", i)
+            }
+            if an.texture is .Some(ti) { check_texture_ref(ti, tex_count)? }
+        }
+        if mat.ext.ior is .Some(ior) {
+            if !is_finite_f64(ior) || ior < 0.0 { fail Error.new(.InvalidValue, "ior must be finite and >= 0", i) }
+        }
+        if mat.ext.dispersion is .Some(dp) {
+            if !is_finite_f64(dp) || dp < 0.0 { fail Error.new(.InvalidValue, "dispersion must be finite and >= 0", i) }
+        }
+        validate_raw_ext_extras(mat.extensions_json, mat.extras_json, i)?
+        validate_raw_ext_extras(mat.pbr.extensions_json, mat.pbr.extras_json, i)?
+    }
+
+    // Track which bufferViews are used as vertex attributes vs indices to catch target mismatches
+    let bv_used_as_index: Vec<bool> = Vec.filled<bool>(doc.buffer_views.len(), false)
+    let bv_used_as_vertex: Vec<bool> = Vec.filled<bool>(doc.buffer_views.len(), false)
+    let bv_vertex_acc_count: Vec<u64> = Vec.filled<u64>(doc.buffer_views.len(), 0)
+
+    for i in 0..doc.meshes.len() {
+        let prims = doc.meshes[i].primitives.view_of()
+        if prims.len() == 0 {
+            fail Error.new(.InvalidValue, "mesh.primitives must be non-empty", i)
+        }
+        for j in 0..prims.len() {
+            let p = prims[j]
+            if p.attributes.len() == 0 && p.draco is .None {
+                fail Error.new(.InvalidValue, "primitive.attributes must be non-empty", i)
+            }
+            if p.indices is .Some(idx_acc) {
+                if idx_acc >= doc.accessors.len() {
+                    fail Error.new(.OutOfBounds, "primitive.indices accessor out of bounds", idx_acc)
+                }
+                let ia = doc.accessors[idx_acc]
+                if ia.accessor_type != .Scalar {
+                    fail Error.new(.TypeMismatch, "primitive.indices accessor must be SCALAR", idx_acc)
+                }
+                match ia.component_type {
+                    .UnsignedByte => {},
+                    .UnsignedShort => {},
+                    .UnsignedInt => {},
+                    _ => fail Error.new(.TypeMismatch, "primitive.indices must be u8, u16, or u32", idx_acc),
+                }
+                if ia.buffer_view is .Some(bv_idx) {
+                    if bv_idx < doc.buffer_views.len() {
+                        bv_used_as_index[bv_idx] = true
+                    }
+                }
+            }
+            if p.material is .Some(mat) {
+                if mat >= doc.materials.len() {
+                    fail Error.new(.OutOfBounds, "primitive.material index out of bounds", mat)
+                }
+            }
+            let expected_vert_count: Option<u64> = .None
+            for k in 0..p.attributes.len() {
+                let attr = p.attributes[k]
+                for prev in 0..k {
+                    if p.attributes[prev].semantic == attr.semantic {
+                        fail Error.new(.DuplicateKey, "duplicate attribute semantic in primitive", prev)
+                    }
+                }
+                if attr.accessor >= doc.accessors.len() {
+                    fail Error.new(.OutOfBounds, "primitive attribute accessor out of bounds", attr.accessor)
+                }
+                let acc = doc.accessors[attr.accessor]
+                validate_vertex_attribute_type(attr.semantic, acc, has_quant, attr.accessor)?
+                if expected_vert_count is .Some(ec) {
+                    if acc.count != ec {
+                        fail Error.new(.InvalidValue, "all primitive attributes must have equal accessor count", attr.accessor)
+                    }
+                } else {
+                    expected_vert_count = .Some(acc.count)
+                }
+                if acc.buffer_view is .Some(bv_idx) {
+                    if bv_idx < doc.buffer_views.len() {
+                        bv_used_as_vertex[bv_idx] = true
+                        bv_vertex_acc_count[bv_idx] = bv_vertex_acc_count[bv_idx] + 1
+                    }
+                }
+            }
+            for t in 0..p.targets.len() {
+                let tattrs = p.targets[t].view_of()
+                for k in 0..tattrs.len() {
+                    let tacc = tattrs[k].accessor
+                    if tacc >= doc.accessors.len() {
+                        fail Error.new(.OutOfBounds, "morph target attribute accessor out of bounds", tacc)
+                    }
+                    if expected_vert_count is .Some(ec) {
+                        if doc.accessors[tacc].count != ec {
+                            fail Error.new(.InvalidValue, "morph target accessor count must match primitive vertex count", tacc)
+                        }
+                    }
+                }
+            }
+            for v in 0..p.variant_mappings.len() {
+                let vm = p.variant_mappings[v]
+                if vm.material >= doc.materials.len() {
+                    fail Error.new(.OutOfBounds, "KHR_materials_variants mapping material out of bounds", vm.material)
+                }
+                for vi in 0..vm.variants.len() {
+                    if vm.variants[vi] >= doc.material_variants.len() {
+                        fail Error.new(.OutOfBounds, "KHR_materials_variants variant index out of bounds", vm.variants[vi])
+                    }
+                }
+            }
+            if p.draco is .Some(dr) {
+                if dr.buffer_view >= doc.buffer_views.len() {
+                    fail Error.new(.OutOfBounds, "KHR_draco_mesh_compression bufferView out of bounds", dr.buffer_view)
+                }
+            }
+        }
+    }
+
+    for i in 0..doc.skins.len() {
+        let skin = doc.skins[i]
+        if skin.joints.len() == 0 {
+            fail Error.new(.InvalidValue, "skin.joints must be non-empty", i)
+        }
+        if skin.skeleton is .Some(sk) {
+            if sk >= doc.nodes.len() {
+                fail Error.new(.OutOfBounds, "skin.skeleton node out of bounds", sk)
+            }
+        }
+        let joint_seen: Vec<bool> = Vec.filled<bool>(doc.nodes.len(), false)
+        for j in 0..skin.joints.len() {
+            let jn = skin.joints[j]
+            if jn >= doc.nodes.len() {
+                fail Error.new(.OutOfBounds, "skin.joints node out of bounds", jn)
+            }
+            if joint_seen[jn] {
+                fail Error.new(.InvalidValue, "duplicate node in skin.joints", jn)
+            }
+            joint_seen[jn] = true
+        }
+        if skin.inverse_bind_matrices is .Some(ibm) {
+            if ibm >= doc.accessors.len() {
+                fail Error.new(.OutOfBounds, "skin.inverseBindMatrices accessor out of bounds", ibm)
+            }
+            let acc = doc.accessors[ibm]
+            if acc.accessor_type != .Mat4 || acc.component_type != .Float {
+                fail Error.new(.TypeMismatch, "skin.inverseBindMatrices must be MAT4 FLOAT", ibm)
+            }
+            if acc.count < skin.joints.len() {
+                fail Error.new(.InvalidValue, "skin.inverseBindMatrices count < joints count", ibm)
+            }
+        }
+    }
+
+    for i in 0..doc.animations.len() {
+        let anim = doc.animations[i]
+        if anim.samplers.len() == 0 || anim.channels.len() == 0 {
+            fail Error.new(.InvalidValue, "animation samplers and channels must be non-empty", i)
+        }
+        for j in 0..anim.samplers.len() {
+            let s = anim.samplers[j]
+            if s.input >= doc.accessors.len() {
+                fail Error.new(.OutOfBounds, "animation sampler input accessor out of bounds", s.input)
+            }
+            if s.output >= doc.accessors.len() {
+                fail Error.new(.OutOfBounds, "animation sampler output accessor out of bounds", s.output)
+            }
+            let in_acc = doc.accessors[s.input]
+            if in_acc.accessor_type != .Scalar || in_acc.component_type != .Float {
+                fail Error.new(.TypeMismatch, "animation sampler input must be SCALAR FLOAT", s.input)
+            }
+        }
+        for j in 0..anim.channels.len() {
+            let ch = anim.channels[j]
+            if ch.sampler >= anim.samplers.len() {
+                fail Error.new(.OutOfBounds, "animation channel sampler index out of bounds", ch.sampler)
+            }
+            if ch.target_node is .Some(tn) {
+                if tn >= doc.nodes.len() {
+                    fail Error.new(.OutOfBounds, "animation target node out of bounds", tn)
+                }
+            }
+            let smp = anim.samplers[ch.sampler]
+            let in_acc = doc.accessors[smp.input]
+            let out_acc = doc.accessors[smp.output]
+            match ch.target_path {
+                .Translation => {
+                    if out_acc.accessor_type != .Vec3 || out_acc.component_type != .Float {
+                        fail Error.new(.TypeMismatch, "translation animation output must be VEC3 FLOAT", smp.output)
+                    }
+                    let want_opt: Option<u64> = if smp.interpolation == .CubicSpline { checked_mul(in_acc.count, 3) } else { .Some(in_acc.count) }
+                    let .Some(want) = want_opt else { fail Error.new(.BufferOverflow, "animation keyframe count overflows u64", smp.output) }
+                    if out_acc.count != want { fail Error.new(.InvalidValue, "translation animation output count mismatch", smp.output) }
+                },
+                .Scale => {
+                    if out_acc.accessor_type != .Vec3 || out_acc.component_type != .Float {
+                        fail Error.new(.TypeMismatch, "scale animation output must be VEC3 FLOAT", smp.output)
+                    }
+                    let want_opt: Option<u64> = if smp.interpolation == .CubicSpline { checked_mul(in_acc.count, 3) } else { .Some(in_acc.count) }
+                    let .Some(want) = want_opt else { fail Error.new(.BufferOverflow, "animation keyframe count overflows u64", smp.output) }
+                    if out_acc.count != want { fail Error.new(.InvalidValue, "scale animation output count mismatch", smp.output) }
+                },
+                .Rotation => {
+                    if out_acc.accessor_type != .Vec4 {
+                        fail Error.new(.TypeMismatch, "rotation animation output must be VEC4", smp.output)
+                    }
+                    if out_acc.component_type != .Float && !out_acc.normalized {
+                        fail Error.new(.TypeMismatch, "rotation animation output must be FLOAT or normalized integer", smp.output)
+                    }
+                    let want_opt: Option<u64> = if smp.interpolation == .CubicSpline { checked_mul(in_acc.count, 3) } else { .Some(in_acc.count) }
+                    let .Some(want) = want_opt else { fail Error.new(.BufferOverflow, "animation keyframe count overflows u64", smp.output) }
+                    if out_acc.count != want { fail Error.new(.InvalidValue, "rotation animation output count mismatch", smp.output) }
+                },
+                .Weights => {
+                    if out_acc.accessor_type != .Scalar {
+                        fail Error.new(.TypeMismatch, "weights animation output must be SCALAR", smp.output)
+                    }
+                    if out_acc.component_type != .Float && !out_acc.normalized {
+                        fail Error.new(.TypeMismatch, "weights animation output must be FLOAT or normalized integer", smp.output)
+                    }
+                },
+            }
+        }
+    }
+
+    for i in 0..doc.buffers.len() {
+        if doc.buffers[i].byte_length == 0 {
+            fail Error.new(.InvalidValue, "buffer.byteLength must be >= 1", i)
+        }
+    }
+
+    for i in 0..doc.buffer_views.len() {
+        let bv = doc.buffer_views[i]
+        if bv.byte_length == 0 {
+            fail Error.new(.InvalidValue, "bufferView.byteLength must be >= 1", i)
+        }
+        if bv.byte_stride is .Some(stride) {
+            if stride < 4 || stride > 252 || (stride % 4) != 0 {
+                fail Error.new(.InvalidValue, "bufferView.byteStride must be a multiple of 4 in [4, 252]", i)
+            }
+        }
+        if bv.target is .Some(tg) {
+            if tg != 34962 && tg != 34963 {
+                fail Error.new(.InvalidValue, "bufferView.target must be 34962 or 34963", i)
+            }
+            if tg == 34962 && bv_used_as_index[i] {
+                fail Error.new(.InvalidValue, "ARRAY_BUFFER bufferView cannot be used for indices", i)
+            }
+            if tg == 34963 && bv_used_as_vertex[i] {
+                fail Error.new(.InvalidValue, "ELEMENT_ARRAY_BUFFER bufferView cannot be used for vertex attributes", i)
+            }
+        }
+        if bv.target is .Some(34963) && bv.byte_stride is .Some(_) {
+            fail Error.new(.InvalidValue, "ELEMENT_ARRAY_BUFFER bufferView must not define byteStride", i)
+        }
+        if bv_used_as_index[i] && bv.byte_stride is .Some(_) {
+            fail Error.new(.InvalidValue, "index bufferView must not define byteStride", i)
+        }
+        if bv.meshopt is .Some(mo) {
+            if mo.buffer >= doc.buffers.len() {
+                fail Error.new(.OutOfBounds, "EXT_meshopt_compression.buffer out of bounds", mo.buffer)
+            }
+            let .Some(mo_end) = checked_add(mo.byte_offset, mo.byte_length) else {
+                fail Error.new(.BufferOverflow, "EXT_meshopt_compression range overflows u64", i)
+            }
+            if mo_end > doc.buffers[mo.buffer].byte_length {
+                fail Error.new(.BufferOverflow, "EXT_meshopt_compression exceeds buffer.byteLength", i)
+            }
+        }
+        validate_raw_ext_extras(bv.extensions_json, bv.extras_json, i)?
+        if bv.buffer >= doc.buffers.len() {
+            fail Error.new(.OutOfBounds, "bufferView.buffer index out of bounds", bv.buffer)
+        }
+        let buf = doc.buffers[bv.buffer]
+        let .Some(end) = checked_add(bv.byte_offset, bv.byte_length) else {
+            fail Error.new(.BufferOverflow, "bufferView offset + length overflows u64", i)
+        }
+        if end > buf.byte_length {
+            fail Error.new(.BufferOverflow, "bufferView exceeds buffer.byteLength", i)
+        }
+    }
+
+    if bin_len is .Some(actual_bin_len) {
+        if doc.buffers.len() > 0 && doc.buffers[0].uri is .None {
+            if doc.buffers[0].byte_length > actual_bin_len {
+                fail Error.new(.Truncated, "glb buffer[0].byteLength exceeds BIN chunk size", doc.buffers[0].byte_length)
+            }
+        }
+        for i in 1..doc.buffers.len() {
+            if doc.buffers[i].uri is .None {
+                fail Error.new(.MissingField, "non-zero buffer without URI is invalid in GLB", i)
+            }
+        }
+    }
+
+    for i in 0..doc.accessors.len() {
+        let acc = doc.accessors[i]
+        if acc.count == 0 {
+            fail Error.new(.InvalidValue, "accessor.count must be >= 1", i)
+        }
+        if acc.normalized {
+            match acc.component_type {
+                .Byte => {},
+                .UnsignedByte => {},
+                .Short => {},
+                .UnsignedShort => {},
+                _ => fail Error.new(.InvalidValue, "accessor.normalized is only valid for i8/u8/i16/u16", i),
+            }
+        }
+        let comp_size = acc.component_type.byte_size()
+        let comp_count = acc.accessor_type.component_count()
+        if acc.min.len() > 0 && acc.min.len() != comp_count {
+            fail Error.new(.InvalidValue, "accessor.min length does not match type component count", i)
+        }
+        if acc.max.len() > 0 && acc.max.len() != comp_count {
+            fail Error.new(.InvalidValue, "accessor.max length does not match type component count", i)
+        }
+        if acc.min.len() == comp_count && acc.max.len() == comp_count {
+            for k in 0..comp_count {
+                if !(acc.min[k] <= acc.max[k]) {
+                    fail Error.new(.InvalidValue, "accessor.min must be finite and <= accessor.max", i)
+                }
+            }
+        }
+        let .Some(elem_size) = accessor_elem_size(acc.accessor_type, acc.component_type) else {
+            fail Error.new(.BufferOverflow, "accessor element size overflows u64", i)
+        }
+        let required_align: u64 = if acc.accessor_type == .Mat2 || acc.accessor_type == .Mat3 {
+            if comp_size < 4 { 4 } else { comp_size }
+        } else {
+            comp_size
+        }
+        if acc.buffer_view is .Some(bv_idx) {
+            if bv_idx >= doc.buffer_views.len() {
+                fail Error.new(.OutOfBounds, "accessor.bufferView index out of bounds", bv_idx)
+            }
+            let bv = doc.buffer_views[bv_idx]
+            if (acc.byte_offset % required_align) != 0 || (bv.byte_offset % required_align) != 0 {
+                fail Error.new(.InvalidValue, "accessor and bufferView byteOffset misaligned", i)
+            }
+            if bv.byte_stride is .Some(stride) {
+                if stride < elem_size {
+                    fail Error.new(.InvalidValue, "bufferView.byteStride is smaller than accessor element size", i)
+                }
+            }
+            let stride = bv.byte_stride ?? elem_size
+            check_span(bv, acc.byte_offset, acc.count, elem_size, stride, i, "accessor exceeds bufferView.byteLength")?
+        } else if acc.byte_offset != 0 {
+            fail Error.new(.InvalidValue, "accessor.byteOffset must be 0 when bufferView is omitted", i)
+        }
+        if acc.sparse is .Some(sp) {
+            if sp.count == 0 || sp.count > acc.count {
+                fail Error.new(.InvalidValue, "accessor.sparse.count must be in [1, accessor.count]", i)
+            }
+            if sp.indices.buffer_view >= doc.buffer_views.len() {
+                fail Error.new(.OutOfBounds, "sparse.indices.bufferView out of bounds", sp.indices.buffer_view)
+            }
+            if sp.values.buffer_view >= doc.buffer_views.len() {
+                fail Error.new(.OutOfBounds, "sparse.values.bufferView out of bounds", sp.values.buffer_view)
+            }
+            let idx_size = sp.indices.component_type.byte_size()
+            match sp.indices.component_type {
+                .UnsignedByte => {},
+                .UnsignedShort => {},
+                .UnsignedInt => {},
+                _ => fail Error.new(.InvalidValue, "sparse.indices.componentType must be u8, u16, or u32", i),
+            }
+            let ibv = doc.buffer_views[sp.indices.buffer_view]
+            if ibv.byte_stride is .Some(_) {
+                fail Error.new(.InvalidValue, "sparse.indices bufferView must not define byteStride", sp.indices.buffer_view)
+            }
+            if (sp.indices.byte_offset % idx_size) != 0 || (ibv.byte_offset % idx_size) != 0 {
+                fail Error.new(.InvalidValue, "sparse.indices offset must be aligned to componentType size", i)
+            }
+            check_span(ibv, sp.indices.byte_offset, sp.count, idx_size, idx_size, i, "sparse.indices exceeds bufferView.byteLength")?
+            let vbv = doc.buffer_views[sp.values.buffer_view]
+            if vbv.byte_stride is .Some(_) {
+                fail Error.new(.InvalidValue, "sparse.values bufferView must not define byteStride", sp.values.buffer_view)
+            }
+            if (sp.values.byte_offset % comp_size) != 0 || (vbv.byte_offset % comp_size) != 0 {
+                fail Error.new(.InvalidValue, "sparse.values offset must be aligned to componentType size", i)
+            }
+            check_span(vbv, sp.values.byte_offset, sp.count, elem_size, elem_size, i, "sparse.values exceeds bufferView.byteLength")?
+        }
+    }
+}

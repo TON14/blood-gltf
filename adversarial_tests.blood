@@ -85,7 +85,15 @@ test "adversarial: rejects invalid UTF-8, trailing bytes, and u64 overflow in GL
     glb[10] = ((new_len >> 16) & 0xFF).to_u8()
     glb[11] = ((new_len >> 24) & 0xFF).to_u8()
     let k1: Error.Kind = try { let _ = parse_glb(glb.view_of(), limits)?; .InvalidValue } catch { e => e.kind }
-    assert k1 == .InvalidChunk
+    assert k1 == .Truncated
+
+    // Well-formed 4-byte aligned unknown extension chunk is preserved (§4.4.3)
+    let ext_chunks: Vec<GlbExtraChunk> = [GlbExtraChunk { chunk_type: 0x54584554, data: [10u8, 20u8, 30u8, 40u8] }]
+    let with_ext = encode_glb_with_chunks(std.bytes.of_str(r#"{"asset":{"version":"2.0"}}"#).view_of(), [1u8, 2u8, 3u8, 4u8], ext_chunks.view_of(), limits)?
+    let g_ext = parse_glb(with_ext.view_of(), limits)?
+    assert g_ext.extra_chunks.len() == 1
+    assert g_ext.extra_chunks[0].chunk_type == 0x54584554
+    assert g_ext.extra_chunks[0].data.len() == 4 && g_ext.extra_chunks[0].data[3] == 40u8
 
     // Invalid UTF-8 in JSON chunk
     let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8, 0xFCu8]

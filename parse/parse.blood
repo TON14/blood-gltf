@@ -1,0 +1,196 @@
+namespace gltf
+
+// Shared low-level JSON cursor helpers, duplicate-key checking, raw extension/extras capture,
+// and public parse / from_glb / check_required_extensions entry points.
+
+fn wrap_json_bad(b: std.json.Bad) -> Error {
+    Error.new(.InvalidJson, b.format(), b.offset())
+}
+
+fn require_object(c: std.json.Cursor, msg: str) fails { Error } {
+    let kind = c.kind() catch { b => fail wrap_json_bad(b) }
+    if kind != .Object {
+        fail Error.new(.InvalidValue, msg.clone(), c.offset())
+    }
+}
+
+fn require_array(c: std.json.Cursor, msg: str) fails { Error } {
+    let kind = c.kind() catch { b => fail wrap_json_bad(b) }
+    if kind != .Array {
+        fail Error.new(.InvalidValue, msg.clone(), c.offset())
+    }
+}
+
+fn check_limit(count: u64, limits: Limits, label: str, offset: u64) fails { Error } {
+    if count >= limits.max_items {
+        fail Error.new(.LimitExceeded, label.clone(), offset)
+    }
+}
+
+fn require_finite(v: f64, msg: str, offset: u64) fails { Error } {
+    if !is_finite_f64(v) {
+        fail Error.new(.InvalidValue, msg.clone(), offset)
+    }
+}
+
+// Reject duplicate keys in a JSON object (RFC 8259 / glTF 2.0 validator rule).
+fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
+    let seen: Set<str> = Set.new<str>()
+    let cur = c
+    let count: u64 = 0
+    loop {
+        let next = cur.next_field() catch { b => fail wrap_json_bad(b) }
+        let .Some(fld) = next else { break }
+        check_limit(count, limits, "object has too many keys", fld.value.offset())?
+        let k = fld.key_str() catch { b => fail wrap_json_bad(b) }
+        if !seen.insert(move k) {
+            fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+        }
+        count += 1
+    }
+}
+
+fn opt_raw_json(c: std.json.Cursor, key: str) -> Option<str> fails { Error } {
+    let opt = c.opt_field(key) catch { b => fail wrap_json_bad(b) }
+    let .Some(fc) = opt else { return .None }
+    let raw_bytes = fc.raw() catch { b => fail wrap_json_bad(b) }
+    let s = std.text.from_utf8_slice(raw_bytes) catch {
+        std.Malformed { at } => fail Error.new(.InvalidUtf8, "invalid UTF-8 in raw JSON field", fc.offset() + at),
+    }
+    .Some(s)
+}
+
+fn parse_f64_vec(c: std.json.Cursor, max_len: u64) -> Vec<f64> fails { Error } {
+    require_array(c, "expected array of numbers")?
+    let out: Vec<f64> = []
+    let cur = c
+    loop {
+        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
+        let .Some(elem) = next else { break }
+        if out.len() >= max_len {
+            fail Error.new(.LimitExceeded, "numeric array exceeds limit", elem.offset())
+        }
+        let v = elem.as_f64() catch { b => fail wrap_json_bad(b) }
+        require_finite(v, "non-finite float value in glTF", elem.offset())?
+        out.push(v)
+    }
+    out
+}
+
+fn parse_u64_vec(c: std.json.Cursor, limits: Limits) -> Vec<u64> fails { Error } {
+    require_array(c, "expected array of indices")?
+    let out: Vec<u64> = []
+    let cur = c
+    loop {
+        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
+        let .Some(elem) = next else { break }
+        check_limit(out.len(), limits, "index array exceeds max_items", elem.offset())?
+        let v = elem.as_u64() catch { b => fail wrap_json_bad(b) }
+        out.push(v)
+    }
+    out
+}
+
+fn parse_str_vec(root: std.json.Cursor, key: str, limits: Limits) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let opt = root.opt_field(key) catch { b => fail wrap_json_bad(b) }
+    let .Some(arr) = opt else { return out }
+    require_array(arr, "expected array of strings")?
+    let cur = arr
+    loop {
+        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
+        let .Some(elem) = next else { break }
+        check_limit(out.len(), limits, "string array exceeds max_items", elem.offset())?
+        let s = elem.as_str() catch { b => fail wrap_json_bad(b) }
+        out.push(s)
+    }
+    out
+}
+
+// Parse "major.minor" glTF 2.x version string into (major, minor).
+fn parse_gltf_version(v: str) -> Option<(u64, u64)> {
+    let dot = v.find(".") catch { std.NotFound { .. } => return .None }
+    if dot == 0 || dot + 1 >= v.len() { return .None }
+    let major = std.num.parse_u64(v[0..dot]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let minor = std.num.parse_u64(v[(dot + 1)..v.len()]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some((major, minor))
+}
+
+fn is_valid_gltf2_version(v: str) -> bool {
+    let .Some((maj, _)) = parse_gltf_version(v) else { return false }
+    maj == 2
+}
+
+fn parse_raw(json_bytes: [u8], limits: Limits) -> Document fails { Error } {
+    if json_bytes.len() > limits.max_json_bytes {
+        fail Error.new(.LimitExceeded, "glTF JSON exceeds max_json_bytes", 0)
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    require_object(root, "glTF root must be a JSON object")?
+    check_unique_keys(root, limits)?
+
+    let asset = parse_asset(root, limits)?
+    let scene = root.opt_u64("scene") catch { b => fail wrap_json_bad(b) }
+    let scenes = parse_scenes(root, limits)?
+    let nodes = parse_nodes(root, limits)?
+    let meshes = parse_meshes(root, limits)?
+    let accessors = parse_accessors(root, limits)?
+    let buffer_views = parse_buffer_views(root, limits)?
+    let buffers = parse_buffers(root, limits)?
+    let materials = parse_materials(root, limits)?
+    let samplers = parse_samplers(root, limits)?
+    let images = parse_images(root, limits)?
+    let textures = parse_textures(root, limits)?
+    let cameras = parse_cameras(root, limits)?
+    let skins = parse_skins(root, limits)?
+    let animations = parse_animations(root, limits)?
+    let extensions_used = parse_str_vec(root, "extensionsUsed", limits)?
+    let extensions_required = parse_str_vec(root, "extensionsRequired", limits)?
+    let extensions_json = opt_raw_json(root, "extensions")?
+    let extras_json = opt_raw_json(root, "extras")?
+    let (lights, material_variants) = parse_root_extensions(root, limits)?
+
+    Document {
+        asset, scene, scenes, nodes, meshes, accessors, buffer_views, buffers,
+        materials, samplers, images, textures, cameras, skins, animations,
+        lights, material_variants,
+        extensions_used, extensions_required,
+        extensions_json, extras_json,
+    }
+}
+
+pub fn parse(json_bytes: [u8], limits: Limits) -> Document fails { Error } {
+    let doc = parse_raw(json_bytes, limits)?
+    validate(doc, .None)?
+    doc
+}
+
+pub fn from_glb(glb: Glb, limits: Limits) -> Document fails { Error } {
+    let doc = parse_raw(glb.json.view_of(), limits)?
+    validate(doc, .Some(glb.bin.len()))?
+    doc
+}
+
+// Fail with UnsupportedExtension if doc.extensions_required lists an extension
+// not present in the caller's `supported` slice.
+pub fn check_required_extensions(doc: Document, supported: [str]) fails { Error } {
+    for i in 0..doc.extensions_required.len() {
+        let req = doc.extensions_required[i]
+        let ok = for j in 0..supported.len() {
+            if supported[j] == req {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail Error.new(.UnsupportedExtension, "required glTF extension is not supported", i)
+        }
+    }
+}

@@ -15,15 +15,19 @@ pub enum Error.Kind {
     InvalidChunk
     InvalidUtf8
     InvalidJson
+    DuplicateKey
     InvalidBase64
+    InvalidUri
     MissingField
     InvalidValue
     OutOfBounds
     BufferOverflow
+    PrimitiveRestart
     NodeCycle
     LimitExceeded
     TypeMismatch
     UnsupportedExtension
+    ResourceNotFound
 }
 
 pub fn Error.new(kind: Error.Kind, move message: str, offset: u64) -> Error {
@@ -169,20 +173,28 @@ pub struct Asset {
     pub generator: Option<str>
     pub copyright: Option<str>
     pub min_version: Option<str>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Buffer {
+    pub name: Option<str>
     pub byte_length: u64
     pub uri: Option<str>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
-@derive(Copy, Eq)
 pub struct BufferView {
+    pub name: Option<str>
     pub buffer: u64
     pub byte_offset: u64
     pub byte_length: u64
     pub byte_stride: Option<u64>
     pub target: Option<u64>
+    pub meshopt: Option<MeshoptCompression>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 @derive(Copy, Eq)
@@ -206,6 +218,7 @@ pub struct Sparse {
 }
 
 pub struct Accessor {
+    pub name: Option<str>
     pub buffer_view: Option<u64>
     pub byte_offset: u64
     pub component_type: ComponentType
@@ -215,26 +228,34 @@ pub struct Accessor {
     pub min: Vec<f64>
     pub max: Vec<f64>
     pub sparse: Option<Sparse>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
-@derive(Copy, Eq)
 pub struct TextureInfo {
     pub index: u64
     pub tex_coord: u64
+    pub transform: Option<TextureTransform>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
-@derive(Copy)
 pub struct NormalTextureInfo {
     pub index: u64
     pub tex_coord: u64
     pub scale: f64
+    pub transform: Option<TextureTransform>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
-@derive(Copy)
 pub struct OcclusionTextureInfo {
     pub index: u64
     pub tex_coord: u64
     pub strength: f64
+    pub transform: Option<TextureTransform>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct PbrMetallicRoughness {
@@ -243,6 +264,8 @@ pub struct PbrMetallicRoughness {
     pub metallic_factor: f64
     pub roughness_factor: f64
     pub metallic_roughness_texture: Option<TextureInfo>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub fn PbrMetallicRoughness.default() -> PbrMetallicRoughness {
@@ -252,6 +275,8 @@ pub fn PbrMetallicRoughness.default() -> PbrMetallicRoughness {
         metallic_factor: 1.0,
         roughness_factor: 1.0,
         metallic_roughness_texture: .None,
+        extensions_json: .None,
+        extras_json: .None,
     }
 }
 
@@ -265,6 +290,9 @@ pub struct Material {
     pub alpha_mode: AlphaMode
     pub alpha_cutoff: f64
     pub double_sided: bool
+    pub ext: MaterialExtensions
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Sampler {
@@ -273,6 +301,8 @@ pub struct Sampler {
     pub min_filter: Option<u64>
     pub wrap_s: u64
     pub wrap_t: u64
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Image {
@@ -280,12 +310,17 @@ pub struct Image {
     pub uri: Option<str>
     pub mime_type: Option<str>
     pub buffer_view: Option<u64>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Texture {
     pub name: Option<str>
     pub sampler: Option<u64>
     pub source: Option<u64>
+    pub basisu_source: Option<u64>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 @derive(Copy)
@@ -307,6 +342,8 @@ pub enum CameraKind {
 pub struct Camera {
     pub name: Option<str>
     pub kind: CameraKind
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Skin {
@@ -314,6 +351,8 @@ pub struct Skin {
     pub inverse_bind_matrices: Option<u64>
     pub skeleton: Option<u64>
     pub joints: Vec<u64>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 @derive(Copy, Eq)
@@ -334,6 +373,8 @@ pub struct Animation {
     pub name: Option<str>
     pub samplers: Vec<AnimationSampler>
     pub channels: Vec<AnimationChannel>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Attribute {
@@ -347,12 +388,18 @@ pub struct Primitive {
     pub material: Option<u64>
     pub mode: PrimitiveMode
     pub targets: Vec<Vec<Attribute>>
+    pub variant_mappings: Vec<VariantMapping>
+    pub draco: Option<DracoCompression>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Mesh {
     pub name: Option<str>
     pub primitives: Vec<Primitive>
     pub weights: Vec<f64>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Node {
@@ -360,23 +407,30 @@ pub struct Node {
     pub mesh: Option<u64>
     pub camera: Option<u64>
     pub skin: Option<u64>
+    pub light: Option<u64>
+    pub visible: bool
     pub children: Vec<u64>
     pub translation: [f64; 3]
     pub rotation: [f64; 4]
     pub scale: [f64; 3]
     pub matrix: Option<[f64; 16]>
     pub weights: Vec<f64>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Scene {
     pub name: Option<str>
     pub nodes: Vec<u64>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Glb {
     pub version: u32
     pub json: Vec<u8>
     pub bin: Vec<u8>
+    pub extra_chunks: Vec<GlbExtraChunk>
 }
 
 pub struct Document {
@@ -395,8 +449,12 @@ pub struct Document {
     pub cameras: Vec<Camera>
     pub skins: Vec<Skin>
     pub animations: Vec<Animation>
+    pub lights: Vec<Light>
+    pub material_variants: Vec<MaterialVariant>
     pub extensions_used: Vec<str>
     pub extensions_required: Vec<str>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub fn checked_add(a: u64, b: u64) -> Option<u64> {
@@ -414,7 +472,6 @@ pub fn checked_mul(a: u64, b: u64) -> Option<u64> {
 }
 
 pub fn is_finite_f64(x: f64) -> bool {
-    // NaN != NaN; infinity - infinity is NaN
     x == x && (x - x) == 0.0
 }
 
@@ -433,4 +490,14 @@ pub fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
         out.push(src[i])
     }
     out
+}
+
+pub fn has_extension(doc: Document, name: str) -> bool {
+    for i in 0..doc.extensions_used.len() {
+        if doc.extensions_used[i] == name { return true }
+    }
+    for i in 0..doc.extensions_required.len() {
+        if doc.extensions_required[i] == name { return true }
+    }
+    false
 }

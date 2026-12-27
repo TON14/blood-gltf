@@ -24,6 +24,30 @@ fn max_base64_len(max_decoded: u64) -> u64 {
     }
 }
 
+pub fn is_data_uri(uri: str) -> bool {
+    let ub = std.bytes.of_str(uri)
+    ub.len() >= 5 && eq_ascii_ci(ub[0..5], "data:")
+}
+
+pub fn encode_data_uri(mime: str, bytes: [u8]) -> str fails { Error } {
+    let mb = std.bytes.of_str(mime)
+    for i in 0..mb.len() {
+        let c = mb[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == ',' {
+            fail Error.new(.InvalidValue, "invalid character in data: URI mime type", i)
+        }
+    }
+    let b64 = std.enc.base64_str(bytes, .Standard)
+    let out = std.bytes.Bytes.with_capacity(13 + mime.len() + b64.len())
+    out.push_str("data:")
+    out.push_str(mime)
+    out.push_str(";base64,")
+    out.push_str(b64)
+    out.into_str() catch {
+        std.Malformed { at } => fail Error.new(.InvalidUtf8, "mime type is not valid UTF-8", at),
+    }
+}
+
 // Strict RFC 2397 data: URI decoding reusing std.enc.base64_decode_vec.
 // Accepts ASCII case-insensitive "data:" scheme and ";base64" indicator.
 pub fn decode_data_uri(uri: str, limits: Limits) -> (str, Vec<u8>) fails { Error } {
@@ -82,8 +106,17 @@ pub fn resolve_buffer(doc: Document, glb_bin: [u8], buffer_index: u64, limits: L
 // Resolve every buffer declared in the document (GLB buffer 0 + any data: URI buffers).
 pub fn resolve_all_buffers(doc: Document, glb_bin: [u8], limits: Limits) -> Vec<Vec<u8>> fails { Error } {
     let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(doc.buffers.len())
+    let total: u64 = 0
     for i in 0..doc.buffers.len() {
-        out.push(resolve_buffer(doc, glb_bin, i, limits)?)
+        let buf = resolve_buffer(doc, glb_bin, i, limits)?
+        let .Some(next_total) = checked_add(total, buf.len()) else {
+            fail Error.new(.LimitExceeded, "cumulative buffer bytes overflow u64", i)
+        }
+        if next_total > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "cumulative buffers exceed max_bin_bytes", i)
+        }
+        total = next_total
+        out.push(buf)
     }
     out
 }

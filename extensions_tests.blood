@@ -1,0 +1,215 @@
+namespace gltf
+
+// Tests for ResourceLoader, URI sanitization, duplicate JSON keys, primitive restart,
+// MAT2/MAT3 column padding, KHR_* extensions, and animation curve sampling.
+
+fn approx(a: f32, b: f32) -> bool {
+    let d = a - b
+    d > -0.001 && d < 0.001
+}
+
+test "resource: sanitize_relative_uri decodes percent-encoding and blocks traversal" {
+    assert sanitize_relative_uri("Box%20With%20Spaces.bin")? == "Box With Spaces.bin"
+    assert sanitize_relative_uri("textures/albedo.png")? == "textures/albedo.png"
+
+    let bad: Vec<str> = [
+        "../secret.bin",
+        "a/../../secret.bin",
+        "/etc/passwd",
+        "file:///etc/passwd",
+        "https://evil.example/a.bin",
+        r#"dir\file.bin"#,
+        "bad%00.bin",
+        "bad%ZZ.bin",
+        "%252e%252e/secret.bin",
+        "foo/.. /bar",
+        "a%0d%0afoo",
+        "a.bin?x=1",
+        "a.bin#frag",
+        "",
+    ]
+    for i in 0..bad.len() {
+        let res: Option<Error.Kind> = try {
+            let _ = sanitize_relative_uri(bad[i])?
+            .None
+        } catch { e => .Some(e.kind) }
+        assert res is .Some(.InvalidUri)
+    }
+}
+
+test "resource: ResourceLoader.None rejects external URIs cleanly" {
+    provide { ResourceLoader.None } {
+        let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"ext.bin"}]}"#).view_of(), Limits.default())?
+        let k: Option<Error.Kind> = try {
+            let _ = resolve_all_buffers_with(doc, [], Limits.default())?
+            .None
+        } catch { e => .Some(e.kind) }
+        assert k is .Some(.ResourceNotFound)
+    }
+}
+
+test "data_uri: encode_data_uri round-trips cleanly" {
+    let payload: Vec<u8> = [0u8, 1u8, 127u8, 128u8, 255u8]
+    let uri = encode_data_uri("application/octet-stream", payload.view_of())?
+    let (mime, decoded) = decode_data_uri(uri, Limits.default())?
+    assert mime == "application/octet-stream"
+    assert decoded.len() == payload.len()
+    for i in 0..payload.len() {
+        assert decoded[i] == payload[i]
+    }
+}
+
+test "spec: rejects duplicate JSON keys and primitive restart index sentinel" {
+    let limits = Limits.default()
+    let dup = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"asset":{"version":"2.0"}}"#)
+    let kd: Option<Error.Kind> = try { let _ = parse(dup.view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert kd is .Some(.DuplicateKey)
+
+    // u8 primitive restart sentinel 255 is forbidden in glTF 2.0 §3.7.2.1
+    let bin: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 255u8, 0u8,
+    ]
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12,"target":34962},{"buffer":0,"byteOffset":12,"byteLength":3,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5121,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), limits)?
+    let kp: Option<Error.Kind> = try {
+        validate_mesh_indices_bin(doc, bin.view_of(), 0, limits)?
+        .None
+    } catch { e => .Some(e.kind) }
+    assert kp is .Some(.PrimitiveRestart)
+}
+
+test "spec: rejects PBR factors out of [0,1], duplicate scene roots, and target mismatch" {
+    let limits = Limits.default()
+    let bad_pbr = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"materials":[{"pbrMetallicRoughness":{"metallicFactor":1.5}}]}"#)
+    let k1: Option<Error.Kind> = try { let _ = parse(bad_pbr.view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k1 is .Some(.InvalidValue)
+
+    let bad_root = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"nodes":[{"children":[1]},{}],"scenes":[{"nodes":[0,1]}]}"#)
+    let k2: Option<Error.Kind> = try { let _ = parse(bad_root.view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k2 is .Some(.InvalidValue)
+
+    let bad_tgt = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12,"target":34962},{"buffer":0,"byteOffset":12,"byteLength":6,"target":34962}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#)
+    let k3: Option<Error.Kind> = try { let _ = parse(bad_tgt.view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k3 is .Some(.InvalidValue)
+}
+
+test "accessor: MAT2 u8 column padding matches glTF 2.0 §3.6.2.4" {
+    // 1 MAT2 UNSIGNED_BYTE: col0 = [1, 2] padded to 4B, col1 = [3, 4] padded to 4B
+    let bin: Vec<u8> = [1u8, 2u8, 0u8, 0u8, 3u8, 4u8, 0u8, 0u8]
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":8}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":8}],"accessors":[{"bufferView":0,"componentType":5121,"count":1,"type":"MAT2"}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), Limits.default())?
+    let bufs: Vec<Vec<u8>> = [bin]
+    let mats = accessor_mat2_in(doc, bufs.view_of(), 0, Limits.default())?
+    assert mats.len() == 1
+    assert mats[0][0] == 1.0 && mats[0][1] == 2.0 && mats[0][2] == 3.0 && mats[0][3] == 4.0
+}
+
+test "extensions: parses KHR_lights_punctual, KHR_materials_*, KHR_texture_transform, variants" {
+    let json = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual","KHR_materials_emissive_strength","KHR_materials_unlit","KHR_materials_variants","KHR_texture_transform","KHR_node_visibility"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"spot","color":[1,0.5,0.2],"intensity":10.0,"range":25.0,"spot":{"innerConeAngle":0.2,"outerConeAngle":0.5}}]},"KHR_materials_variants":{"variants":[{"name":"Midnight"}]}},"textures":[{}],"materials":[{"extensions":{"KHR_materials_unlit":{},"KHR_materials_emissive_strength":{"emissiveStrength":4.5}},"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":[0.1,0.2],"rotation":0.5,"scale":[2.0,3.0],"texCoord":1}}}}}],"nodes":[{"extensions":{"KHR_lights_punctual":{"light":0},"KHR_node_visibility":{"visible":false}}}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), Limits.default())?
+    assert doc.lights.len() == 1
+    assert doc.lights[0].intensity == 10.0
+    assert doc.material_variants.len() == 1
+    assert doc.material_variants[0].name == "Midnight"
+    assert doc.materials[0].ext.unlit
+    if doc.materials[0].ext.emissive_strength is .Some(es) { assert es == 4.5 } else { assert false }
+    assert doc.nodes[0].light is .Some(0)
+    assert !doc.nodes[0].visible
+    let .Some(bct) = doc.materials[0].pbr.base_color_texture else { assert false; return }
+    let .Some(tt) = bct.transform else { assert false; return }
+    assert tt.scale[0] == 2.0 && tt.tex_coord is .Some(1)
+    let m3 = texture_transform_mat3(tt)
+    assert m3[6] == 0.1 && m3[7] == 0.2
+
+    // Lossless JSON round-trip preserves raw extensions verbatim!
+    let enc = encode_document(doc)?
+    let doc2 = parse(enc.view_of(), Limits.default())?
+    assert doc2.lights.len() == 1
+    assert doc2.materials[0].ext.unlit
+    if doc2.materials[0].ext.emissive_strength is .Some(es2) { assert es2 == 4.5 } else { assert false }
+    assert doc2.nodes[0].light is .Some(0)
+    assert !doc2.nodes[0].visible
+    let .Some(bct2) = doc2.materials[0].pbr.base_color_texture else { assert false; return }
+    let .Some(tt2) = bct2.transform else { assert false; return }
+    assert tt2.scale[0] == 2.0 && tt2.tex_coord is .Some(1)
+}
+
+test "security: encode_document rejects injected raw extensions_json and extras_json" {
+    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"}}"#).view_of(), Limits.default())?
+    doc.extras_json = .Some(r#"1,"scene":999"#)
+    let k1: Option<Error.Kind> = try { let _ = encode_document(doc)?; .None } catch { e => .Some(e.kind) }
+    assert k1 is .Some(.InvalidJson)
+
+    doc.extras_json = .None
+    doc.extensions_json = .Some("[1,2]")
+    let k2: Option<Error.Kind> = try { let _ = encode_document(doc)?; .None } catch { e => .Some(e.kind) }
+    assert k2 is .Some(.InvalidJson)
+}
+
+test "animate: STEP, LINEAR, CUBICSPLINE, and shortest-path quat_slerp" {
+    let times: Vec<f32> = [0.0, 2.0]
+    let vals: Vec<[f32; 3]> = [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]]
+    let mid_lin = sample_vec3(times.view_of(), vals.view_of(), .Linear, 1.0)?
+    assert approx(mid_lin[0], 5.0) && approx(mid_lin[1], 10.0) && approx(mid_lin[2], 15.0)
+
+    let mid_step = sample_vec3(times.view_of(), vals.view_of(), .Step, 1.0)?
+    assert approx(mid_step[0], 0.0)
+
+    // Clamping outside range
+    let before = sample_vec3(times.view_of(), vals.view_of(), .Linear, -5.0)?
+    assert approx(before[0], 0.0)
+    let after = sample_vec3(times.view_of(), vals.view_of(), .Linear, 9.0)?
+    assert approx(after[0], 10.0)
+
+    // CUBICSPLINE with zero tangents hits midpoint smoothly
+    let cvals: Vec<[f32; 3]> = [
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+    ]
+    let cmid = sample_vec3(times.view_of(), cvals.view_of(), .CubicSpline, 1.0)?
+    assert approx(cmid[0], 5.0)
+
+    // Antipodal quaternions stay on shortest path (dot > 0)
+    let q = quat_slerp([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, -1.0], 0.5)
+    assert approx(q[3], 1.0) || approx(q[3], -1.0)
+}
+
+test "geometry: smooth normals on unit triangle and transform_aabb" {
+    let pts: Vec<[f32; 3]> = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    let idx: Vec<u32> = [0, 1, 2]
+    let norms = compute_smooth_normals(pts.view_of(), idx.view_of())?
+    assert norms.len() == 3
+    assert approx(norms[0][2], 1.0)
+
+    let m = trs_to_mat4([10.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [2.0, 2.0, 2.0])
+    let (lo, hi) = transform_aabb(m, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])?
+    assert approx(lo[0], 8.0) && approx(hi[0], 12.0)
+
+    // Reject trailing indices not divisible by 3
+    let bad_idx: Vec<u32> = [0, 1]
+    let kn: Option<Error.Kind> = try { let _ = compute_smooth_normals(pts.view_of(), bad_idx.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert kn is .Some(.InvalidValue)
+
+    // Valid tiny (sub-millimeter) triangle normal must not collapse to default [0,1,0]
+    let tiny: Vec<[f32; 3]> = [[0.0, 0.0, 0.0], [0.0005, 0.0, 0.0], [0.0, 0.0005, 0.0]]
+    let tn = compute_smooth_normals(tiny.view_of(), idx.view_of())?
+    assert approx(tn[0][2], 1.0)
+}
+
+test "animate: rejects NaN sample time and non-monotonic intervals" {
+    let nan = std.f32.from_bits(0x7FC00000)
+    let times: Vec<f32> = [0.0, 1.0]
+    let k1: Option<Error.Kind> = try { let _ = keyframe_interval(times.view_of(), nan)?; .None } catch { e => .Some(e.kind) }
+    assert k1 is .Some(.InvalidValue)
+
+    let bad_times: Vec<f32> = [2.0, 1.0, 3.0]
+    let k2: Option<Error.Kind> = try { let _ = keyframe_interval(bad_times.view_of(), 2.5)?; .None } catch { e => .Some(e.kind) }
+    assert k2 is .Some(.InvalidValue)
+}
+
+test "accessor: rejects truncated MAT2 u8 bufferView matching §3.6.2.4 8-byte padded size" {
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5121,"count":1,"type":"MAT2"}]}"#
+    let k: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(json).view_of(), Limits.default())?; .None } catch { e => .Some(e.kind) }
+    assert k is .Some(.BufferOverflow)
+}

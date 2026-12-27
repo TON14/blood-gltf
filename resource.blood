@@ -1,0 +1,167 @@
+namespace gltf
+
+// Pluggable external resource loading service keeping `package "gltf"` strictly `caps: []`.
+// Callers supply their own `layer MyLoader: gltf.ResourceLoader` (filesystem, HTTP, VFS, or mock).
+pub service ResourceLoader {
+    fn load(uri: str) -> Vec<u8> fails { Error }
+}
+
+// Default empty loader that rejects all external URIs (useful for untrusted/self-contained inputs).
+pub layer ResourceLoader.None: ResourceLoader {
+    fn load(uri: str) -> Vec<u8> fails { Error } {
+        fail Error.new(.ResourceNotFound, "external resource loading is disabled", 0)
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+// Safely percent-decode and sanitize a relative glTF URI before handing it to ResourceLoader.
+// Rejects schemes (file://, http://, etc.), absolute paths, backslashes, NUL bytes, and `..` segments.
+pub fn sanitize_relative_uri(uri: str) -> str fails { Error } {
+    if uri.len() == 0 {
+        fail Error.new(.InvalidUri, "empty resource URI", 0)
+    }
+    let src = std.bytes.of_str(uri)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b == '%' {
+            if i + 2 >= src.len() {
+                fail Error.new(.InvalidUri, "truncated percent-encoding in URI", i)
+            }
+            let .Some(hi) = hex_val(src[i + 1]) else {
+                fail Error.new(.InvalidUri, "invalid percent-encoding hex digit in URI", i + 1)
+            }
+            let .Some(lo) = hex_val(src[i + 2]) else {
+                fail Error.new(.InvalidUri, "invalid percent-encoding hex digit in URI", i + 2)
+            }
+            let decoded = (hi << 4) | lo
+            if decoded < 0x20u8 || decoded == 0x7Fu8 {
+                fail Error.new(.InvalidUri, "control byte forbidden in URI", i)
+            }
+            out.push_byte(decoded)
+            i += 3
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            fail Error.new(.InvalidUri, "control byte forbidden in URI", i)
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let decoded_str = out.into_str() catch {
+        std.Malformed { at } => fail Error.new(.InvalidUtf8, "decoded URI is not valid UTF-8", at),
+    }
+    if decoded_str.contains("%") || decoded_str.contains("?") || decoded_str.contains("#") {
+        fail Error.new(.InvalidUri, "double-encoded '%', query '?', and fragment '#' forbidden in URI", 0)
+    }
+    if decoded_str.starts_with("/") || decoded_str.contains("\\") || decoded_str.contains(":") {
+        fail Error.new(.InvalidUri, "URI must be a relative POSIX path without scheme or drive", 0)
+    }
+    let parts = decoded_str.split("/")
+    for p in 0..parts.len() {
+        let seg = parts[p]
+        if seg.len() == 0 || seg == "." || seg == ".." || seg.ends_with(".") || seg.ends_with(" ") {
+            fail Error.new(.InvalidUri, "unsafe or empty path segment in URI", 0)
+        }
+    }
+    decoded_str
+}
+
+// Resolve every buffer declared in `doc` using GLB buffer 0, inline data: URIs, or ResourceLoader.
+pub fn resolve_all_buffers_with(doc: Document, glb_bin: [u8], limits: Limits) -> Vec<Vec<u8>> needs { ResourceLoader } fails { Error } {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(doc.buffers.len())
+    let total: u64 = 0
+    for i in 0..doc.buffers.len() {
+        let buf = doc.buffers[i]
+        let loaded: Vec<u8> = if buf.uri is .Some(uri) {
+            if is_data_uri(uri) {
+                let (_, decoded) = decode_data_uri(uri, limits)?
+                if decoded.len() < buf.byte_length {
+                    fail Error.new(.Truncated, "decoded buffer URI shorter than buffer.byteLength", i)
+                }
+                decoded
+            } else {
+                let safe = sanitize_relative_uri(uri)?
+                let ext = ResourceLoader.load(safe)?
+                if ext.len() > limits.max_bin_bytes {
+                    fail Error.new(.LimitExceeded, "external buffer exceeds max_bin_bytes", i)
+                }
+                if ext.len() < buf.byte_length {
+                    fail Error.new(.Truncated, "external buffer shorter than buffer.byteLength", i)
+                }
+                ext
+            }
+        } else {
+            if i != 0 {
+                fail Error.new(.MissingField, "non-zero buffer without URI is not supported", i)
+            }
+            if buf.byte_length > limits.max_bin_bytes || glb_bin.len() > limits.max_bin_bytes {
+                fail Error.new(.LimitExceeded, "GLB BIN buffer exceeds max_bin_bytes", i)
+            }
+            if glb_bin.len() < buf.byte_length {
+                fail Error.new(.Truncated, "GLB BIN chunk shorter than buffer[0].byteLength", i)
+            }
+            copy_bytes_vec(glb_bin[0..buf.byte_length])
+        }
+        let .Some(next_total) = checked_add(total, loaded.len()) else {
+            fail Error.new(.LimitExceeded, "cumulative buffer bytes overflow u64", i)
+        }
+        if next_total > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "cumulative buffers exceed max_bin_bytes", i)
+        }
+        total = next_total
+        out.push(loaded)
+    }
+    out
+}
+
+// Resolve an image across bufferViews, data: URIs, or external URIs via ResourceLoader.
+pub fn resolve_image_with(doc: Document, buffers: [Vec<u8>], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) needs { ResourceLoader } fails { Error } {
+    if image_index >= doc.images.len() {
+        fail Error.new(.OutOfBounds, "image index out of bounds", image_index)
+    }
+    let img = doc.images[image_index]
+    if img.buffer_view is .Some(bv_idx) {
+        if img.uri is .Some(_) {
+            fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
+        }
+        let view = buffer_view_bytes_in(doc, buffers, bv_idx)?
+        if view.len() > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
+        }
+        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
+        return (mime, copy_bytes_vec(view))
+    }
+    if img.uri is .Some(uri) {
+        if is_data_uri(uri) {
+            let (mime, decoded) = decode_data_uri(uri, limits)?
+            let out_mime: Option<str> = if img.mime_type is .Some(m) {
+                .Some(m.clone())
+            } else if mime.len() > 0 {
+                .Some(mime)
+            } else {
+                .None
+            }
+            return (out_mime, decoded)
+        }
+        let safe = sanitize_relative_uri(uri)?
+        let loaded = ResourceLoader.load(safe)?
+        if loaded.len() > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "external image exceeds max_bin_bytes", image_index)
+        }
+        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
+        return (mime, loaded)
+    }
+    fail Error.new(.MissingField, "image has neither bufferView nor URI", image_index)
+}

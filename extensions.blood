@@ -1,0 +1,160 @@
+namespace gltf
+
+// Typed data structures for ratified Khronos glTF 2.0 extensions (pure Blood, zero C codecs).
+// Unknown extensions on any glTFProperty are preserved verbatim in `extensions_json`.
+
+@derive(Copy)
+pub struct TextureTransform {
+    pub offset: [f64; 2]
+    pub rotation: f64
+    pub scale: [f64; 2]
+    pub tex_coord: Option<u64>
+}
+
+pub fn TextureTransform.default() -> TextureTransform {
+    TextureTransform {
+        offset: [0.0, 0.0],
+        rotation: 0.0,
+        scale: [1.0, 1.0],
+        tex_coord: .None,
+    }
+}
+
+// Column-major 3x3 UV transform matrix per KHR_texture_transform spec:
+// M = T * R * S applied to (u, v, 1).
+pub fn texture_transform_mat3(t: TextureTransform) -> [f64; 9] {
+    let (s, c) = std.f64.sin_cos(t.rotation)
+    let sx = t.scale[0]
+    let sy = t.scale[1]
+    [
+        c * sx,      -s * sx,     0.0,
+        s * sy,       c * sy,     0.0,
+        t.offset[0],  t.offset[1], 1.0,
+    ]
+}
+
+@derive(Copy)
+pub enum LightKind {
+    Directional
+    Point
+    Spot {
+        inner_cone_angle: f64
+        outer_cone_angle: f64
+    }
+}
+
+pub struct Light {
+    pub name: Option<str>
+    pub color: [f64; 3]
+    pub intensity: f64
+    pub range: Option<f64>
+    pub kind: LightKind
+}
+
+pub struct MaterialVariant {
+    pub name: str
+}
+
+pub struct VariantMapping {
+    pub material: u64
+    pub variants: Vec<u64>
+}
+
+pub struct Clearcoat {
+    pub factor: f64
+    pub texture: Option<TextureInfo>
+    pub roughness_factor: f64
+    pub roughness_texture: Option<TextureInfo>
+    pub normal_texture: Option<NormalTextureInfo>
+}
+
+pub struct Sheen {
+    pub color_factor: [f64; 3]
+    pub color_texture: Option<TextureInfo>
+    pub roughness_factor: f64
+    pub roughness_texture: Option<TextureInfo>
+}
+
+pub struct Specular {
+    pub factor: f64
+    pub texture: Option<TextureInfo>
+    pub color_factor: [f64; 3]
+    pub color_texture: Option<TextureInfo>
+}
+
+pub struct Transmission {
+    pub factor: f64
+    pub texture: Option<TextureInfo>
+}
+
+pub struct Volume {
+    pub thickness_factor: f64
+    pub thickness_texture: Option<TextureInfo>
+    pub attenuation_distance: Option<f64>
+    pub attenuation_color: [f64; 3]
+}
+
+pub struct Iridescence {
+    pub factor: f64
+    pub texture: Option<TextureInfo>
+    pub ior: f64
+    pub thickness_min: f64
+    pub thickness_max: f64
+    pub thickness_texture: Option<TextureInfo>
+}
+
+pub struct Anisotropy {
+    pub strength: f64
+    pub rotation: f64
+    pub texture: Option<TextureInfo>
+}
+
+pub struct MaterialExtensions {
+    pub unlit: bool
+    pub emissive_strength: Option<f64>
+    pub ior: Option<f64>
+    pub dispersion: Option<f64>
+    pub clearcoat: Option<Clearcoat>
+    pub sheen: Option<Sheen>
+    pub specular: Option<Specular>
+    pub transmission: Option<Transmission>
+    pub volume: Option<Volume>
+    pub iridescence: Option<Iridescence>
+    pub anisotropy: Option<Anisotropy>
+}
+
+pub fn MaterialExtensions.empty() -> MaterialExtensions {
+    MaterialExtensions {
+        unlit: false,
+        emissive_strength: .None,
+        ior: .None,
+        dispersion: .None,
+        clearcoat: .None,
+        sheen: .None,
+        specular: .None,
+        transmission: .None,
+        volume: .None,
+        iridescence: .None,
+        anisotropy: .None,
+    }
+}
+
+pub struct MeshoptCompression {
+    pub buffer: u64
+    pub byte_offset: u64
+    pub byte_length: u64
+    pub byte_stride: u64
+    pub count: u64
+    pub mode: str
+    pub filter: Option<str>
+}
+
+pub struct DracoCompression {
+    pub buffer_view: u64
+    pub attributes: Vec<Attribute>
+}
+
+pub struct GlbExtraChunk {
+    pub chunk_type: u32
+    pub data: Vec<u8>
+}
