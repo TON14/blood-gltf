@@ -29,6 +29,21 @@ pub fn is_data_uri(uri: str) -> bool {
     ub.len() >= 5 && eq_ascii_ci(ub[0..5], "data:")
 }
 
+fn parse_data_uri_mime_raw(uri: str) -> Option<(str, u64)> {
+    let ub = std.bytes.of_str(uri)
+    if ub.len() < 5 || !eq_ascii_ci(ub[0..5], "data:") {
+        return .None
+    }
+    let comma_at = uri.find(",") catch {
+        std.NotFound { .. } => return .None,
+    }
+    let header_bytes = ub[5..comma_at]
+    if header_bytes.len() < 7 || !eq_ascii_ci(header_bytes[(header_bytes.len() - 7)..header_bytes.len()], ";base64") {
+        return .None
+    }
+    .Some((uri[5..(comma_at - 7)].clone(), comma_at + 1))
+}
+
 pub fn encode_data_uri(mime: str, bytes: [u8]) -> str fails { Error } {
     let mb = std.bytes.of_str(mime)
     for i in 0..mb.len() {
@@ -38,7 +53,13 @@ pub fn encode_data_uri(mime: str, bytes: [u8]) -> str fails { Error } {
         }
     }
     let b64 = std.enc.base64_str(bytes, .Standard)
-    let out = std.bytes.Bytes.with_capacity(13 + mime.len() + b64.len())
+    let .Some(hdr_cap) = checked_add(13, mime.len()) else {
+        fail Error.new(.BufferOverflow, "data: URI capacity overflows u64", mime.len())
+    }
+    let .Some(cap) = checked_add(hdr_cap, b64.len()) else {
+        fail Error.new(.BufferOverflow, "data: URI capacity overflows u64", b64.len())
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
     out.push_str("data:")
     out.push_str(mime)
     out.push_str(";base64,")
@@ -77,21 +98,21 @@ pub fn decode_data_uri(uri: str, limits: Limits) -> (str, Vec<u8>) fails { Error
     (mime, decoded)
 }
 
-// Resolve a buffer by index from either the embedded GLB BIN chunk (buffer 0)
-// or an inline base64 data: URI. External file URIs fail cleanly (caps: []).
-pub fn resolve_buffer(doc: Document, glb_bin: [u8], buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
-    if buffer_index >= doc.buffers.len() {
-        fail Error.new(.OutOfBounds, "buffer index out of bounds", buffer_index)
+fn check_cum_buffer_bytes(total: u64, added: u64, limits: Limits, idx: u64) -> u64 fails { Error } {
+    let .Some(next_total) = checked_add(total, added) else {
+        fail Error.new(.LimitExceeded, "cumulative buffer bytes overflow u64", idx)
     }
-    let buf = doc.buffers[buffer_index]
-    if buf.uri is .Some(uri) {
-        let (_, decoded) = decode_data_uri(uri, limits)?
-        if decoded.len() < buf.byte_length {
-            fail Error.new(.Truncated, "decoded buffer URI shorter than buffer.byteLength", buffer_index)
-        }
-        return decoded
+    if next_total > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "cumulative buffers exceed max_bin_bytes", idx)
     }
+    next_total
+}
+
+fn resolve_glb_buffer0(buf: Buffer, glb_bin: [u8], buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
     if buffer_index != 0 {
+        if is_meshopt_fallback_buffer(buf) {
+            fail Error.new(.UnsupportedExtension, "meshopt fallback buffer requires external decoder", buffer_index)
+        }
         fail Error.new(.MissingField, "non-zero buffer without URI is not supported", buffer_index)
     }
     if buf.byte_length > limits.max_bin_bytes || glb_bin.len() > limits.max_bin_bytes {
@@ -103,83 +124,94 @@ pub fn resolve_buffer(doc: Document, glb_bin: [u8], buffer_index: u64, limits: L
     copy_bytes_vec(glb_bin[0..buf.byte_length])
 }
 
+fn resolve_inline_buffer_uri(buf: Buffer, uri: str, buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
+    let (_, decoded) = decode_data_uri(uri, limits)?
+    if decoded.len() < buf.byte_length {
+        fail Error.new(.Truncated, "decoded buffer URI shorter than buffer.byteLength", buffer_index)
+    }
+    decoded
+}
+
+fn image_mime_or_none(img: Image, uri_mime: str) -> Option<str> {
+    if img.mime_type is .Some(m) {
+        .Some(m.clone())
+    } else if uri_mime.len() > 0 {
+        .Some(uri_mime.clone())
+    } else {
+        .None
+    }
+}
+
+fn copy_image_view(img: Image, view: [u8], bv_idx: u64, limits: Limits) -> (Option<str>, Vec<u8>) fails { Error } {
+    if view.len() > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
+    }
+    let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
+    (mime, copy_bytes_vec(view))
+}
+
+// Resolve a buffer by index from either the embedded GLB BIN chunk (buffer 0)
+// or an inline base64 data: URI. External file URIs fail cleanly (caps: []).
+pub fn resolve_buffer(doc: Document, glb_bin: [u8], buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
+    if buffer_index >= doc.buffers.len() {
+        fail Error.new(.OutOfBounds, "buffer index out of bounds", buffer_index)
+    }
+    let buf = doc.buffers[buffer_index]
+    if buf.uri is .Some(uri) {
+        return resolve_inline_buffer_uri(buf, uri, buffer_index, limits)?
+    }
+    resolve_glb_buffer0(buf, glb_bin, buffer_index, limits)?
+}
+
 // Resolve every buffer declared in the document (GLB buffer 0 + any data: URI buffers).
 pub fn resolve_all_buffers(doc: Document, glb_bin: [u8], limits: Limits) -> Vec<Vec<u8>> fails { Error } {
     let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(doc.buffers.len())
     let total: u64 = 0
     for i in 0..doc.buffers.len() {
         let buf = resolve_buffer(doc, glb_bin, i, limits)?
-        let .Some(next_total) = checked_add(total, buf.len()) else {
-            fail Error.new(.LimitExceeded, "cumulative buffer bytes overflow u64", i)
-        }
-        if next_total > limits.max_bin_bytes {
-            fail Error.new(.LimitExceeded, "cumulative buffers exceed max_bin_bytes", i)
-        }
-        total = next_total
+        total = check_cum_buffer_bytes(total, buf.len(), limits, i)?
         out.push(buf)
     }
     out
 }
 
-// Resolve an image by index from either a bufferView in buffer 0 or a data: URI.
-// Rejects unvalidated images specifying both uri and bufferView.
-pub fn resolve_image(doc: Document, bin: [u8], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) fails { Error } {
+fn check_image_for_resolve(doc: Document, image_index: u64) fails { Error } {
     if image_index >= doc.images.len() {
         fail Error.new(.OutOfBounds, "image index out of bounds", image_index)
     }
     let img = doc.images[image_index]
+    if img.buffer_view is .Some(_) && img.uri is .Some(_) {
+        fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
+    }
+}
+
+// Resolve an image by index from either a bufferView in buffer 0 or a data: URI.
+// Rejects unvalidated images specifying both uri and bufferView.
+pub fn resolve_image(doc: Document, bin: [u8], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) fails { Error } {
+    check_image_for_resolve(doc, image_index)?
+    let img = doc.images[image_index]
     if img.buffer_view is .Some(bv_idx) {
-        if img.uri is .Some(_) {
-            fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
-        }
         let view = buffer_view_bytes(doc, bin, bv_idx)?
-        if view.len() > limits.max_bin_bytes {
-            fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
-        }
-        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
-        return (mime, copy_bytes_vec(view))
+        return copy_image_view(img, view, bv_idx, limits)?
     }
     if img.uri is .Some(uri) {
         let (mime, decoded) = decode_data_uri(uri, limits)?
-        let out_mime: Option<str> = if img.mime_type is .Some(m) {
-            .Some(m.clone())
-        } else if mime.len() > 0 {
-            .Some(mime)
-        } else {
-            .None
-        }
-        return (out_mime, decoded)
+        return (image_mime_or_none(img, mime), decoded)
     }
     fail Error.new(.MissingField, "image has neither bufferView nor data: URI", image_index)
 }
 
 // Resolve an image by index across multiple resolved buffers (multi-buffer .gltf).
 pub fn resolve_image_in(doc: Document, buffers: [Vec<u8>], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) fails { Error } {
-    if image_index >= doc.images.len() {
-        fail Error.new(.OutOfBounds, "image index out of bounds", image_index)
-    }
+    check_image_for_resolve(doc, image_index)?
     let img = doc.images[image_index]
     if img.buffer_view is .Some(bv_idx) {
-        if img.uri is .Some(_) {
-            fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
-        }
         let view = buffer_view_bytes_in(doc, buffers, bv_idx)?
-        if view.len() > limits.max_bin_bytes {
-            fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
-        }
-        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
-        return (mime, copy_bytes_vec(view))
+        return copy_image_view(img, view, bv_idx, limits)?
     }
     if img.uri is .Some(uri) {
         let (mime, decoded) = decode_data_uri(uri, limits)?
-        let out_mime: Option<str> = if img.mime_type is .Some(m) {
-            .Some(m.clone())
-        } else if mime.len() > 0 {
-            .Some(mime)
-        } else {
-            .None
-        }
-        return (out_mime, decoded)
+        return (image_mime_or_none(img, mime), decoded)
     }
     fail Error.new(.MissingField, "image has neither bufferView nor data: URI", image_index)
 }

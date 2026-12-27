@@ -69,13 +69,21 @@ pub fn sanitize_relative_uri(uri: str) -> str fails { Error } {
         fail Error.new(.InvalidUri, "URI must be a relative POSIX path without scheme or drive", 0)
     }
     let parts = decoded_str.split("/")
+    let clean: Vec<str> = []
     for p in 0..parts.len() {
         let seg = parts[p]
-        if seg.len() == 0 || seg == "." || seg == ".." || seg.ends_with(".") || seg.ends_with(" ") {
+        if seg == "." {
+            continue
+        }
+        if seg.len() == 0 || seg == ".." || seg.ends_with(".") || seg.ends_with(" ") {
             fail Error.new(.InvalidUri, "unsafe or empty path segment in URI", 0)
         }
+        clean.push(seg.clone())
     }
-    decoded_str
+    if clean.len() == 0 {
+        fail Error.new(.InvalidUri, "URI resolves to empty relative path", 0)
+    }
+    std.text.join(clean, "/")
 }
 
 // Resolve every buffer declared in `doc` using GLB buffer 0, inline data: URIs, or ResourceLoader.
@@ -86,11 +94,7 @@ pub fn resolve_all_buffers_with(doc: Document, glb_bin: [u8], limits: Limits) ->
         let buf = doc.buffers[i]
         let loaded: Vec<u8> = if buf.uri is .Some(uri) {
             if is_data_uri(uri) {
-                let (_, decoded) = decode_data_uri(uri, limits)?
-                if decoded.len() < buf.byte_length {
-                    fail Error.new(.Truncated, "decoded buffer URI shorter than buffer.byteLength", i)
-                }
-                decoded
+                resolve_inline_buffer_uri(buf, uri, i, limits)?
             } else {
                 let safe = sanitize_relative_uri(uri)?
                 let ext = ResourceLoader.load(safe)?
@@ -103,24 +107,9 @@ pub fn resolve_all_buffers_with(doc: Document, glb_bin: [u8], limits: Limits) ->
                 ext
             }
         } else {
-            if i != 0 {
-                fail Error.new(.MissingField, "non-zero buffer without URI is not supported", i)
-            }
-            if buf.byte_length > limits.max_bin_bytes || glb_bin.len() > limits.max_bin_bytes {
-                fail Error.new(.LimitExceeded, "GLB BIN buffer exceeds max_bin_bytes", i)
-            }
-            if glb_bin.len() < buf.byte_length {
-                fail Error.new(.Truncated, "GLB BIN chunk shorter than buffer[0].byteLength", i)
-            }
-            copy_bytes_vec(glb_bin[0..buf.byte_length])
+            resolve_glb_buffer0(buf, glb_bin, i, limits)?
         }
-        let .Some(next_total) = checked_add(total, loaded.len()) else {
-            fail Error.new(.LimitExceeded, "cumulative buffer bytes overflow u64", i)
-        }
-        if next_total > limits.max_bin_bytes {
-            fail Error.new(.LimitExceeded, "cumulative buffers exceed max_bin_bytes", i)
-        }
-        total = next_total
+        total = check_cum_buffer_bytes(total, loaded.len(), limits, i)?
         out.push(loaded)
     }
     out
@@ -128,32 +117,16 @@ pub fn resolve_all_buffers_with(doc: Document, glb_bin: [u8], limits: Limits) ->
 
 // Resolve an image across bufferViews, data: URIs, or external URIs via ResourceLoader.
 pub fn resolve_image_with(doc: Document, buffers: [Vec<u8>], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) needs { ResourceLoader } fails { Error } {
-    if image_index >= doc.images.len() {
-        fail Error.new(.OutOfBounds, "image index out of bounds", image_index)
-    }
+    check_image_for_resolve(doc, image_index)?
     let img = doc.images[image_index]
     if img.buffer_view is .Some(bv_idx) {
-        if img.uri is .Some(_) {
-            fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
-        }
         let view = buffer_view_bytes_in(doc, buffers, bv_idx)?
-        if view.len() > limits.max_bin_bytes {
-            fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
-        }
-        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
-        return (mime, copy_bytes_vec(view))
+        return copy_image_view(img, view, bv_idx, limits)?
     }
     if img.uri is .Some(uri) {
         if is_data_uri(uri) {
             let (mime, decoded) = decode_data_uri(uri, limits)?
-            let out_mime: Option<str> = if img.mime_type is .Some(m) {
-                .Some(m.clone())
-            } else if mime.len() > 0 {
-                .Some(mime)
-            } else {
-                .None
-            }
-            return (out_mime, decoded)
+            return (image_mime_or_none(img, mime), decoded)
         }
         let safe = sanitize_relative_uri(uri)?
         let loaded = ResourceLoader.load(safe)?

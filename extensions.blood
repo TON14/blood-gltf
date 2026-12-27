@@ -158,3 +158,29 @@ pub struct GlbExtraChunk {
     pub chunk_type: u32
     pub data: Vec<u8>
 }
+
+// Detect whether a buffer declares KHR_meshopt_compression or EXT_meshopt_compression
+// with `"fallback": true` (meaning bytes are omitted and require an external decoder).
+pub fn is_meshopt_fallback_buffer(buf: Buffer) -> bool {
+    let .Some(ej) = buf.extensions_json else { return false }
+    let cur = std.json.Cursor.new(std.bytes.of_str(ej).view_of())
+    let k_opt = cur.opt_field("KHR_meshopt_compression") catch {
+        std.json.Bad { .. } => return false,
+    }
+    if k_opt is .Some(kc) {
+        let fb = kc.bool_or("fallback", false) catch {
+            std.json.Bad { .. } => false,
+        }
+        if fb { return true }
+    }
+    let e_opt = cur.opt_field("EXT_meshopt_compression") catch {
+        std.json.Bad { .. } => return false,
+    }
+    if e_opt is .Some(ec) {
+        let fb = ec.bool_or("fallback", false) catch {
+            std.json.Bad { .. } => false,
+        }
+        if fb { return true }
+    }
+    false
+}

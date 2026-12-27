@@ -1,31 +1,42 @@
 # gltf
 
-Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`) verified differentially against official Khronos conformance suites.
+Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`) verified differentially against official Khronos conformance suites (**975** official files total).
 
-## Conformance & Verification
+## Conformance & Verification (`v0.5.0`)
 
 | Check | Result |
 |---|---|
-| `KhronosGroup/glTF-Asset-Generator` `Output/Positive` | **202 / 202 PASS** |
-| `KhronosGroup/glTF-Asset-Generator` `Output/Negative` | **14 / 14 PASS** |
-| `KhronosGroup/glTF-Sample-Assets` (core, heavy & `KHR_*` models) | **44 / 44 PASS** |
-| Lossless `encode_document_glb` → official `gltf-validator 2.0.0-dev.3.10` | **35 / 35 PASS** |
-| `blood test` (unit, Khronos, extensions, animation, adversarial, property) | All green (0 fail / skip / refuse) |
-| `blood test -k "property" --seeds 500` | **500 / 500 PASS** |
+| `KhronosGroup/glTF-Asset-Generator` `Output/Positive` | **202 / 202 PASS** *(1 skipped by validator)* |
+| `KhronosGroup/glTF-Asset-Generator` `Output/Negative` | **14 / 14 PASS** *(2 skipped by validator)* |
+| `KhronosGroup/glTF-Sample-Assets` (**all 157 models**, all 16 variants + 24 bundled) | **377 / 377 PASS (0 FAIL)** |
+| Lossless round-trip (`encode_document` / `encode_glb_with_chunks`) → `gltf-validator` + structural digest diff | **377 / 377 PASS (0 semantic diffs)** |
+| `KhronosGroup/glTF-Validator` `test/base` (263 cases) | **258 / 263 PASS** *(0 false accepts; 5 documented strictness diffs below)* |
+| `KhronosGroup/glTF-Validator` `test/ext` (16 typed `KHR_*`, 89 cases) | **86 / 89 PASS** *(0 false accepts; 3 documented strictness diffs below)* |
+| `KhronosGroup/glTF-Validator` `test/ext` (other 6 exts incl. `KHR_animation_pointer`, 30 cases) | **29 / 30 PASS** *(0 false accepts; 1 documented strictness diff below)* |
+| `blood test` (unit, Khronos, extensions, `KHR_animation_pointer`, mutation round-trip, `validate_buffers`, adversarial, property) | **54 / 54 PASS** (0 fail / skip / refuse) |
+| `blood test -k "property" --seeds 1000` | **1000 / 1000 PASS** |
 | `blood check` & `blood lint` (`{"lexicon": true}`) | **0 errors, 0 findings** |
-| `wasm32-wasip1 --opt z` (`parse` + `world_matrices` + `encode_document` + `sample_vec3`) | **385 KB raw / 120 KB gzip** |
+| `wasm32-wasip1 --opt z` (`parse` + `world_matrices` + `encode_document` + `sample_vec3`) | **491.4 KB raw / 141.1 KB gzip** |
 
-### Release CLI Throughput (cold spawn + disk read + parse + validate + `world_matrices`)
+### Documented Strictness Differences vs `gltf-validator 2.0.0-dev.3.10` (9 of 382 cases, 0 false accepts)
 
-- `Duck.glb` (0.11 MB): **1.65 ms** (best 1.34 ms)
-- `AlphaBlendModeTest.glb` (2.84 MB): **6.34 ms** (**448 MB/s**)
-- `DamagedHelmet.glb` (3.60 MB): **7.77 ms** (**463 MB/s**)
-- `BarramundiFish.glb` (11.91 MB): **34.03 ms** (**350 MB/s**, best 23.75 ms)
+All 9 remaining diffs are cases where `blood-gltf` **rejects** inputs that `gltf-validator` only warns on or allows as forward-compat placeholders:
+- `test/base` (5): `accessor/unknown_type.gltf`, `buffer/data_uri.glb` (non-base64 `data:` URI), `buffer/valid_placeholder.glb` (non-zero buffer without `uri` or meshopt `fallback: true`), `glb/extra_data.glb` (trailing bytes past declared GLB length), `json/integer_written_as_float.gltf` (`1.0` where integer expected).
+- `test/ext` (4): `KHR_lights_punctual` (`directional_light_with_range.gltf`, `unknown_type.gltf`), `KHR_node_visibility` (`unexpected_extension.gltf` placed on `materials`), `KHR_animation_pointer` (`missing_extension_declaration.gltf` missing `KHR_animation_pointer` in `extensionsUsed`).
+
+### Release CLI Throughput (cold spawn + disk read + GLB parse + validate + deep extraction + `validate_buffers` + `validate_image_bytes`)
+
+- `Duck.glb` (0.11 MB): **2.16 ms** (best 1.90 ms)
+- `AlphaBlendModeTest.glb` (2.84 MB): **13.63 ms** (**208 MB/s**)
+- `DamagedHelmet.glb` (3.60 MB): **18.20 ms** (**198 MB/s**)
+- `BarramundiFish.glb` (11.91 MB): **39.81 ms** (**299 MB/s**)
+- `ABeautifulGame.glb` (40.99 MB): **173.45 ms** (**236 MB/s**)
+- `NodePerformanceTest.glb` (36.23 MB): **475.36 ms** (**76 MB/s**, massive scene hierarchy)
 
 ## Install
 
 ```sh
-blood pkg add github:<your-user>/blood-gltf@v0.4.0
+blood pkg add github:<your-user>/blood-gltf@v0.5.0
 ```
 
 ## Quick Start
@@ -33,8 +44,10 @@ blood pkg add github:<your-user>/blood-gltf@v0.4.0
 ```blood
 let limits = gltf.Limits.default()
 let (doc, bin) = gltf.parse_glb_document(glb_bytes, limits)?
-let positions = gltf.accessor_vec3(doc, bin.view_of(), 0, limits)?
-let indices = gltf.accessor_indices(doc, bin.view_of(), 1, limits)?
+let bufs = gltf.resolve_all_buffers(doc, bin.view_of(), limits)?
+gltf.validate_buffers(doc, bufs.view_of(), limits)?
+let positions = gltf.accessor_vec3_in(doc, bufs.view_of(), 0, limits)?
+let indices = gltf.accessor_indices_in(doc, bufs.view_of(), 1, limits)?
 let worlds = gltf.world_matrices(doc)?
 ```
 
@@ -47,7 +60,7 @@ let buffers = provide { MyFsLoader } {
 }
 ```
 
-`sanitize_relative_uri` percent-decodes relative POSIX paths and blocks schemes, control bytes, double-encoded `%`, queries/fragments, backslashes, trailing spaces/dots, and `..` traversal.
+`sanitize_relative_uri` percent-decodes relative POSIX paths, normalizes `./` segments, and blocks schemes, control bytes, double-encoded `%`, queries/fragments, backslashes, trailing spaces/dots, and `..` traversal.
 
 ### Animation Sampling
 
@@ -57,27 +70,32 @@ let rot = gltf.sample_quat(times, rotations, .Linear, t_sec)?   // shortest-path
 let w = gltf.sample_weights(times, weights, .Step, target_count, t_sec)?
 ```
 
+### Mutation & Lossless Re-encoding
+
+`encode_document` and `encode_document_glb` validate via `validate_with_limits` and regenerate typed `KHR_*` extension JSON fragments from in-memory struct fields (`lights`, `material_variants`, `visible`, `materials[].ext.*`, `TextureInfo.transform`, `basisu_source`, `meshopt`, `draco`, `variant_mappings`, `target_pointer`) while preserving unknown vendor extension keys verbatim with zero duplicate keys.
+
 ## Supported Khronos 2.0 Extensions
 
-- **Typed parse + validation:** `KHR_texture_transform` (+ `texture_transform_mat3`), `KHR_lights_punctual`, `KHR_node_visibility`, `KHR_mesh_quantization`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_materials_ior`, `KHR_materials_dispersion`, `KHR_materials_clearcoat`, `KHR_materials_sheen`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_iridescence`, `KHR_materials_anisotropy`, `KHR_materials_variants`.
-- **Metadata + hook points (pure Blood, no bundled C codecs):** `KHR_draco_mesh_compression`, `EXT_meshopt_compression`, `KHR_texture_basisu`.
-- **Unknown extensions & `extras`:** Preserved verbatim via validated raw JSON on `Document`, `Asset`, `Scene`, `Node`, `Mesh`, `Primitive`, `Material`, `PbrMetallicRoughness`, `TextureInfo`, `NormalTextureInfo`, `OcclusionTextureInfo`, `Texture`, `Sampler`, `Image`, `Camera`, `Skin`, `Animation`, `Buffer`, `BufferView`, and `Accessor`.
+- **Typed parse + validation + mutation re-encoding (17):** `KHR_texture_transform` (+ `texture_transform_mat3`), `KHR_lights_punctual`, `KHR_node_visibility`, `KHR_mesh_quantization`, `KHR_animation_pointer`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_materials_ior`, `KHR_materials_dispersion`, `KHR_materials_clearcoat`, `KHR_materials_sheen`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_iridescence`, `KHR_materials_anisotropy`, `KHR_materials_variants`.
+- **Metadata + hook points (pure Blood, no bundled C/C++ codecs):** `KHR_draco_mesh_compression`, `KHR_meshopt_compression` & `EXT_meshopt_compression` (+ `is_meshopt_fallback_buffer`), `KHR_texture_basisu` (KTX2).
+- **Unknown extensions & `extras`:** Preserved verbatim via validated raw JSON across core structs (including `TextureInfo`, `NormalTextureInfo`, `OcclusionTextureInfo`, `AnimationChannel`, and `AnimationChannelTarget`), with recursive duplicate-key validation (depth-bounded at 64).
 
 ## Capabilities & Safety
 
 - **Library `caps: []`** (zero filesystem, network, clock, or FFI access; `test_caps: [.Fs]` is test-only).
 - **GLB 2.0 §4.4.3 compliant:** preserves well-formed 4-byte-aligned unknown extension chunks in `Glb.extra_chunks`; rejects unaligned/truncated chunks, duplicate JSON/BIN, invalid UTF-8, and trailing garbage.
-- **Strict validation:** duplicate JSON key rejection, overflow-checked offset/stride math, 4-byte `MAT2`/`MAT3` column padding (§3.6.2.4), `primitive.indices` primitive-restart rejection (§3.7.2.1), `sparse` overrides across all readers with strictly increasing indices, normalized integer decoding (§3.11), forest/tree hierarchy, `NaN`-safe `keyframe_interval`/`mesh_bounds`/`compute_smooth_normals`.
+- **Strict structural & binary validation:** `validate_with_limits` (duplicate JSON keys, `EMPTY_ENTITY`, `ExtSlot` placement, `extensionsRequired ⊆ extensionsUsed`, `MAT2`/`MAT3` tight last-element spans & `% comp_size` alignment per §3.6.2.4, distinct vertex-accessor `byteStride`, scale-invariant TRS `node.matrix`, memoized `O(N)` forest/skin root checks, `KHR_*` ranges) + optional `validate_buffers` (`min`/`max`, finite floats, normalized quats/`NORMAL`/`TANGENT`, `COLOR_n` clamping, `JOINTS_n`/`WEIGHTS_n`, `IBM` bottom row, primitive-restart sentinel) + `validate_image_bytes` (PNG/JPEG/WebP/KTX2 framing).
 
 ## Architecture
 
-- `types.blood`, `extensions.blood` — data model & typed `KHR_*` extensions
+- `types.blood`, `extensions.blood` — data model, typed `KHR_*` extensions, `is_meshopt_fallback_buffer`
 - `glb.blood` — GLB 2.0 container parser/encoder (§4.4.3)
 - `data_uri.blood`, `resource.blood` — RFC 2397 `data:` URIs & `service ResourceLoader`
-- `parse/{parse,sections,validate}.blood` — strict JSON parser & single authoritative validator
-- `accessor.blood` — unified single- & multi-buffer typed readers (`scalar`, `vec2/3/4`, `mat2/3/4`, `joints`, `indices`, `sparse`, normalized ints)
+- `parse/{parse,sections,validate}.blood` — strict JSON parser, `ExtSlot` placement & authoritative `validate_with_limits`
+- `validate_buffers.blood` — buffer-level & image container validator (`validate_buffers`, `validate_image_bytes`)
+- `accessor.blood` — deduplicated single- & multi-buffer typed readers (`scalar`, `vec2/3/4`, `mat2/3/4`, `joints`, `indices`, `sparse`, normalized ints, `accessor_tight_elem_size`)
 - `scene.blood`, `animate.blood`, `geometry.blood` — `world_matrices`, `skin_matrices`, `mesh_bounds`, animation sampling, smooth normals, `transform_aabb`
-- `encode.blood` — validated lossless JSON/GLB serializer
+- `encode.blood` — validated serializer with typed `KHR_*` extension merging & unknown-key preservation
 
 ## License
 

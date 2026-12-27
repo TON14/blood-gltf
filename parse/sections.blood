@@ -58,77 +58,85 @@ fn parse_texture_info(c: std.json.Cursor, limits: Limits) -> TextureInfo fails {
 fn parse_root_extensions(root: std.json.Cursor, limits: Limits) -> (Vec<Light>, Vec<MaterialVariant>) fails { Error } {
     let lights: Vec<Light> = []
     let variants: Vec<MaterialVariant> = []
-    let ext_opt = root.opt_field("extensions") catch { b => fail wrap_json_bad(b) }
-    let .Some(ec) = ext_opt else { return (lights, variants) }
-    require_object(ec, "root extensions must be an object")?
+    let .Some(ec) = opt_extensions_obj(root, limits)? else { return (lights, variants) }
 
     let lp_opt = ec.opt_field("KHR_lights_punctual") catch { b => fail wrap_json_bad(b) }
     if lp_opt is .Some(lpc) {
         require_object(lpc, "KHR_lights_punctual must be an object")?
+        check_unique_keys(lpc, limits)?
         let larr_opt = lpc.opt_field("lights") catch { b => fail wrap_json_bad(b) }
-        if larr_opt is .Some(larr) {
-            require_array(larr, "KHR_lights_punctual.lights must be an array")?
-            let cur = larr
-            loop {
-                let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-                let .Some(item) = next else { break }
-                check_limit(lights.len(), limits, "too many lights", item.offset())?
-                require_object(item, "light entry must be an object")?
-                let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-                let color: [f64; 3] = [1.0, 1.0, 1.0]
-                let col_opt = item.opt_field("color") catch { b => fail wrap_json_bad(b) }
-                if col_opt is .Some(cc) {
-                    let cv = parse_f64_vec(cc, 3)?
-                    if cv.len() != 3 { fail Error.new(.InvalidValue, "light.color must have 3 elements", cc.offset()) }
-                    color = [cv[0], cv[1], cv[2]]
-                }
-                let intensity = item.f64_or("intensity", 1.0) catch { b => fail wrap_json_bad(b) }
-                require_finite(intensity, "light.intensity must be finite", item.offset())?
-                let range = item.opt_f64("range") catch { b => fail wrap_json_bad(b) }
-                if range is .Some(r) {
-                    require_finite(r, "light.range must be finite", item.offset())?
-                    if r <= 0.0 { fail Error.new(.InvalidValue, "light.range must be > 0", item.offset()) }
-                }
-                let ltype_opt = item.opt_str("type") catch { b => fail wrap_json_bad(b) }
-                let .Some(ltype) = ltype_opt else { fail Error.new(.MissingField, "light missing type", item.offset()) }
-                let kind: LightKind = match ltype {
-                    "directional" => .Directional,
-                    "point" => .Point,
-                    "spot" => {
-                        let inner: f64 = 0.0
-                        let outer: f64 = 0.7853981633974483
-                        let sp_opt = item.opt_field("spot") catch { b => fail wrap_json_bad(b) }
-                        if sp_opt is .Some(spc) {
-                            require_object(spc, "light.spot must be an object")?
-                            inner = spc.f64_or("innerConeAngle", 0.0) catch { b => fail wrap_json_bad(b) }
-                            outer = spc.f64_or("outerConeAngle", 0.7853981633974483) catch { b => fail wrap_json_bad(b) }
-                        }
-                        .Spot { inner_cone_angle: inner, outer_cone_angle: outer }
-                    },
-                    _ => fail Error.new(.InvalidValue, "unsupported KHR_lights_punctual light type", item.offset()),
-                }
-                lights.push(Light { name, color, intensity, range, kind })
-            }
+        let .Some(larr) = larr_opt else {
+            fail Error.new(.MissingField, "KHR_lights_punctual missing required lights array", lpc.offset())
         }
+        require_array(larr, "KHR_lights_punctual.lights must be an array")?
+        let cur = larr
+        loop {
+            let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
+            let .Some(item) = next else { break }
+            check_limit(lights.len(), limits, "too many lights", item.offset())?
+            require_object(item, "light entry must be an object")?
+            check_unique_keys(item, limits)?
+            let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
+            let color: [f64; 3] = [1.0, 1.0, 1.0]
+            let col_opt = item.opt_field("color") catch { b => fail wrap_json_bad(b) }
+            if col_opt is .Some(cc) {
+                let cv = parse_f64_vec(cc, 3)?
+                if cv.len() != 3 { fail Error.new(.InvalidValue, "light.color must have 3 elements", cc.offset()) }
+                color = [cv[0], cv[1], cv[2]]
+            }
+            let intensity = item.f64_or("intensity", 1.0) catch { b => fail wrap_json_bad(b) }
+            require_finite(intensity, "light.intensity must be finite", item.offset())?
+            let range = item.opt_f64("range") catch { b => fail wrap_json_bad(b) }
+            if range is .Some(r) {
+                require_finite(r, "light.range must be finite", item.offset())?
+                if r <= 0.0 { fail Error.new(.InvalidValue, "light.range must be > 0", item.offset()) }
+            }
+            let ltype_opt = item.opt_str("type") catch { b => fail wrap_json_bad(b) }
+            let .Some(ltype) = ltype_opt else { fail Error.new(.MissingField, "light missing type", item.offset()) }
+            let kind: LightKind = match ltype {
+                "directional" => .Directional,
+                "point" => .Point,
+                "spot" => {
+                    let sp_opt = item.opt_field("spot") catch { b => fail wrap_json_bad(b) }
+                    let .Some(spc) = sp_opt else {
+                        fail Error.new(.MissingField, "spot light missing required spot object", item.offset())
+                    }
+                    require_object(spc, "light.spot must be an object")?
+                    check_unique_keys(spc, limits)?
+                    let inner = spc.f64_or("innerConeAngle", 0.0) catch { b => fail wrap_json_bad(b) }
+                    let outer = spc.f64_or("outerConeAngle", 0.7853981633974483) catch { b => fail wrap_json_bad(b) }
+                    require_finite(inner, "light.spot.innerConeAngle must be finite", spc.offset())?
+                    require_finite(outer, "light.spot.outerConeAngle must be finite", spc.offset())?
+                    .Spot { inner_cone_angle: inner, outer_cone_angle: outer }
+                },
+                _ => fail Error.new(.InvalidValue, "unsupported KHR_lights_punctual light type", item.offset()),
+            }
+            lights.push(Light { name, color, intensity, range, kind })
+        }
+        require_non_empty(lights.len(), "KHR_lights_punctual.lights must not be empty", larr.offset())?
     }
 
     let mv_opt = ec.opt_field("KHR_materials_variants") catch { b => fail wrap_json_bad(b) }
     if mv_opt is .Some(mvc) {
         require_object(mvc, "KHR_materials_variants must be an object")?
+        check_unique_keys(mvc, limits)?
         let varr_opt = mvc.opt_field("variants") catch { b => fail wrap_json_bad(b) }
-        if varr_opt is .Some(varr) {
-            require_array(varr, "KHR_materials_variants.variants must be an array")?
-            let cur = varr
-            loop {
-                let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-                let .Some(item) = next else { break }
-                check_limit(variants.len(), limits, "too many material variants", item.offset())?
-                require_object(item, "variant entry must be an object")?
-                let nm_opt = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-                let .Some(name) = nm_opt else { fail Error.new(.MissingField, "variant missing name", item.offset()) }
-                variants.push(MaterialVariant { name })
-            }
+        let .Some(varr) = varr_opt else {
+            fail Error.new(.MissingField, "KHR_materials_variants missing required variants array", mvc.offset())
         }
+        require_array(varr, "KHR_materials_variants.variants must be an array")?
+        let cur = varr
+        loop {
+            let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
+            let .Some(item) = next else { break }
+            check_limit(variants.len(), limits, "too many material variants", item.offset())?
+            require_object(item, "variant entry must be an object")?
+            check_unique_keys(item, limits)?
+            let nm_opt = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
+            let .Some(name) = nm_opt else { fail Error.new(.MissingField, "variant missing name", item.offset()) }
+            variants.push(MaterialVariant { name })
+        }
+        require_non_empty(variants.len(), "KHR_materials_variants.variants must not be empty", varr.offset())?
     }
 
     (lights, variants)
@@ -136,19 +144,19 @@ fn parse_root_extensions(root: std.json.Cursor, limits: Limits) -> (Vec<Light>, 
 
 fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialExtensions fails { Error } {
     let me = MaterialExtensions.empty()
-    let ext_opt = item.opt_field("extensions") catch { b => fail wrap_json_bad(b) }
-    let .Some(ec) = ext_opt else { return me }
-    require_object(ec, "material extensions must be an object")?
+    let .Some(ec) = opt_extensions_obj(item, limits)? else { return me }
 
     let unlit_opt = ec.opt_field("KHR_materials_unlit") catch { b => fail wrap_json_bad(b) }
     if unlit_opt is .Some(uc) {
         require_object(uc, "KHR_materials_unlit must be an object")?
+        check_unique_keys(uc, limits)?
         me.unlit = true
     }
 
     let es_opt = ec.opt_field("KHR_materials_emissive_strength") catch { b => fail wrap_json_bad(b) }
     if es_opt is .Some(c) {
         require_object(c, "KHR_materials_emissive_strength must be an object")?
+        check_unique_keys(c, limits)?
         let v = c.f64_or("emissiveStrength", 1.0) catch { b => fail wrap_json_bad(b) }
         require_finite(v, "emissiveStrength must be finite", c.offset())?
         if v < 0.0 { fail Error.new(.InvalidValue, "emissiveStrength must be >= 0", c.offset()) }
@@ -158,6 +166,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let ior_opt = ec.opt_field("KHR_materials_ior") catch { b => fail wrap_json_bad(b) }
     if ior_opt is .Some(c) {
         require_object(c, "KHR_materials_ior must be an object")?
+        check_unique_keys(c, limits)?
         let v = c.f64_or("ior", 1.5) catch { b => fail wrap_json_bad(b) }
         require_finite(v, "ior must be finite", c.offset())?
         me.ior = .Some(v)
@@ -166,6 +175,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let disp_opt = ec.opt_field("KHR_materials_dispersion") catch { b => fail wrap_json_bad(b) }
     if disp_opt is .Some(c) {
         require_object(c, "KHR_materials_dispersion must be an object")?
+        check_unique_keys(c, limits)?
         let v = c.f64_or("dispersion", 0.0) catch { b => fail wrap_json_bad(b) }
         require_finite(v, "dispersion must be finite", c.offset())?
         me.dispersion = .Some(v)
@@ -174,6 +184,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let cc_opt = ec.opt_field("KHR_materials_clearcoat") catch { b => fail wrap_json_bad(b) }
     if cc_opt is .Some(c) {
         require_object(c, "KHR_materials_clearcoat must be an object")?
+        check_unique_keys(c, limits)?
         let factor = c.f64_or("clearcoatFactor", 0.0) catch { b => fail wrap_json_bad(b) }
         let tex_opt = c.opt_field("clearcoatTexture") catch { b => fail wrap_json_bad(b) }
         let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
@@ -184,6 +195,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
         let normal_texture: Option<NormalTextureInfo> = if ntex_opt is .Some(nc) {
             let ti = parse_texture_info(nc, limits)?
             let scale = nc.f64_or("scale", 1.0) catch { b => fail wrap_json_bad(b) }
+            require_finite(scale, "clearcoatNormalTexture.scale must be finite", nc.offset())?
             .Some(NormalTextureInfo { index: ti.index, tex_coord: ti.tex_coord, scale, transform: ti.transform, extensions_json: ti.extensions_json, extras_json: ti.extras_json })
         } else { .None }
         me.clearcoat = .Some(Clearcoat { factor, texture, roughness_factor, roughness_texture, normal_texture })
@@ -192,6 +204,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let sh_opt = ec.opt_field("KHR_materials_sheen") catch { b => fail wrap_json_bad(b) }
     if sh_opt is .Some(c) {
         require_object(c, "KHR_materials_sheen must be an object")?
+        check_unique_keys(c, limits)?
         let color_factor: [f64; 3] = [0.0, 0.0, 0.0]
         let cf_opt = c.opt_field("sheenColorFactor") catch { b => fail wrap_json_bad(b) }
         if cf_opt is .Some(cfc) {
@@ -210,6 +223,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let sp_opt = ec.opt_field("KHR_materials_specular") catch { b => fail wrap_json_bad(b) }
     if sp_opt is .Some(c) {
         require_object(c, "KHR_materials_specular must be an object")?
+        check_unique_keys(c, limits)?
         let factor = c.f64_or("specularFactor", 1.0) catch { b => fail wrap_json_bad(b) }
         let tex_opt = c.opt_field("specularTexture") catch { b => fail wrap_json_bad(b) }
         let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
@@ -228,6 +242,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let tr_opt = ec.opt_field("KHR_materials_transmission") catch { b => fail wrap_json_bad(b) }
     if tr_opt is .Some(c) {
         require_object(c, "KHR_materials_transmission must be an object")?
+        check_unique_keys(c, limits)?
         let factor = c.f64_or("transmissionFactor", 0.0) catch { b => fail wrap_json_bad(b) }
         let tex_opt = c.opt_field("transmissionTexture") catch { b => fail wrap_json_bad(b) }
         let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
@@ -237,10 +252,14 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let vl_opt = ec.opt_field("KHR_materials_volume") catch { b => fail wrap_json_bad(b) }
     if vl_opt is .Some(c) {
         require_object(c, "KHR_materials_volume must be an object")?
+        check_unique_keys(c, limits)?
         let thickness_factor = c.f64_or("thicknessFactor", 0.0) catch { b => fail wrap_json_bad(b) }
         let ttex_opt = c.opt_field("thicknessTexture") catch { b => fail wrap_json_bad(b) }
         let thickness_texture: Option<TextureInfo> = if ttex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
         let attenuation_distance = c.opt_f64("attenuationDistance") catch { b => fail wrap_json_bad(b) }
+        if attenuation_distance is .Some(ad) {
+            require_finite(ad, "attenuationDistance must be finite", c.offset())?
+        }
         let attenuation_color: [f64; 3] = [1.0, 1.0, 1.0]
         let ac_opt = c.opt_field("attenuationColor") catch { b => fail wrap_json_bad(b) }
         if ac_opt is .Some(acc) {
@@ -254,12 +273,15 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let ir_opt = ec.opt_field("KHR_materials_iridescence") catch { b => fail wrap_json_bad(b) }
     if ir_opt is .Some(c) {
         require_object(c, "KHR_materials_iridescence must be an object")?
+        check_unique_keys(c, limits)?
         let factor = c.f64_or("iridescenceFactor", 0.0) catch { b => fail wrap_json_bad(b) }
         let tex_opt = c.opt_field("iridescenceTexture") catch { b => fail wrap_json_bad(b) }
         let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
         let ior = c.f64_or("iridescenceIor", 1.3) catch { b => fail wrap_json_bad(b) }
         let thickness_min = c.f64_or("iridescenceThicknessMinimum", 100.0) catch { b => fail wrap_json_bad(b) }
         let thickness_max = c.f64_or("iridescenceThicknessMaximum", 400.0) catch { b => fail wrap_json_bad(b) }
+        require_finite(thickness_min, "iridescenceThicknessMinimum must be finite", c.offset())?
+        require_finite(thickness_max, "iridescenceThicknessMaximum must be finite", c.offset())?
         let ttex_opt = c.opt_field("iridescenceThicknessTexture") catch { b => fail wrap_json_bad(b) }
         let thickness_texture: Option<TextureInfo> = if ttex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
         me.iridescence = .Some(Iridescence { factor, texture, ior, thickness_min, thickness_max, thickness_texture })
@@ -268,6 +290,7 @@ fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialE
     let an_opt = ec.opt_field("KHR_materials_anisotropy") catch { b => fail wrap_json_bad(b) }
     if an_opt is .Some(c) {
         require_object(c, "KHR_materials_anisotropy must be an object")?
+        check_unique_keys(c, limits)?
         let strength = c.f64_or("anisotropyStrength", 0.0) catch { b => fail wrap_json_bad(b) }
         let rotation = c.f64_or("anisotropyRotation", 0.0) catch { b => fail wrap_json_bad(b) }
         let tex_opt = c.opt_field("anisotropyTexture") catch { b => fail wrap_json_bad(b) }
@@ -316,6 +339,7 @@ fn parse_buffers(root: std.json.Cursor, limits: Limits) -> Vec<Buffer> fails { E
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Buffer { name, byte_length, uri, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "buffers must not be empty", arr.offset())?
     out
 }
 
@@ -340,11 +364,16 @@ fn parse_buffer_views(root: std.json.Cursor, limits: Limits) -> Vec<BufferView> 
         let byte_stride = item.opt_u64("byteStride") catch { b => fail wrap_json_bad(b) }
         let target = item.opt_u64("target") catch { b => fail wrap_json_bad(b) }
         let meshopt: Option<MeshoptCompression> = .None
-        let ext_opt = item.opt_field("extensions") catch { b => fail wrap_json_bad(b) }
-        if ext_opt is .Some(ec) {
-            let mo_opt = ec.opt_field("EXT_meshopt_compression") catch { b => fail wrap_json_bad(b) }
+        if opt_extensions_obj(item, limits)? is .Some(ec) {
+            let mo_ext = ec.opt_field("EXT_meshopt_compression") catch { b => fail wrap_json_bad(b) }
+            let mo_opt = if mo_ext is .Some(_) {
+                mo_ext
+            } else {
+                ec.opt_field("KHR_meshopt_compression") catch { b => fail wrap_json_bad(b) }
+            }
             if mo_opt is .Some(moc) {
-                require_object(moc, "EXT_meshopt_compression must be an object")?
+                require_object(moc, "meshopt_compression must be an object")?
+                check_unique_keys(moc, limits)?
                 let mb_opt = moc.opt_u64("buffer") catch { b => fail wrap_json_bad(b) }
                 let .Some(mb) = mb_opt else { fail Error.new(.MissingField, "meshopt missing buffer", moc.offset()) }
                 let mbo = moc.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
@@ -364,6 +393,7 @@ fn parse_buffer_views(root: std.json.Cursor, limits: Limits) -> Vec<BufferView> 
         let extras_json = opt_raw_json(item, "extras")?
         out.push(BufferView { name, buffer, byte_offset, byte_length, byte_stride, target, meshopt, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "bufferViews must not be empty", arr.offset())?
     out
 }
 
@@ -412,6 +442,10 @@ fn parse_accessors(root: std.json.Cursor, limits: Limits) -> Vec<Accessor> fails
         check_unique_keys(item, limits)?
         let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
         let buffer_view = item.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
+        let has_byte_offset = (item.opt_field("byteOffset") catch { b => fail wrap_json_bad(b) }) is .Some(_)
+        if buffer_view is .None && has_byte_offset {
+            fail Error.new(.InvalidValue, "accessor.byteOffset requires bufferView", item.offset())
+        }
         let byte_offset = item.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
         let ct_opt = item.opt_u64("componentType") catch { b => fail wrap_json_bad(b) }
         let .Some(ct_code) = ct_opt else { fail Error.new(.MissingField, "accessor missing componentType", item.offset()) }
@@ -432,6 +466,7 @@ fn parse_accessors(root: std.json.Cursor, limits: Limits) -> Vec<Accessor> fails
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Accessor { name, buffer_view, byte_offset, component_type, normalized, count, accessor_type, min, max, sparse, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "accessors must not be empty", arr.offset())?
     out
 }
 
@@ -456,6 +491,7 @@ fn parse_samplers(root: std.json.Cursor, limits: Limits) -> Vec<Sampler> fails {
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Sampler { name, mag_filter, min_filter, wrap_s, wrap_t, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "samplers must not be empty", arr.offset())?
     out
 }
 
@@ -479,6 +515,7 @@ fn parse_images(root: std.json.Cursor, limits: Limits) -> Vec<Image> fails { Err
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Image { name, uri, mime_type, buffer_view, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "images must not be empty", arr.offset())?
     out
 }
 
@@ -498,18 +535,29 @@ fn parse_textures(root: std.json.Cursor, limits: Limits) -> Vec<Texture> fails {
         let sampler = item.opt_u64("sampler") catch { b => fail wrap_json_bad(b) }
         let source = item.opt_u64("source") catch { b => fail wrap_json_bad(b) }
         let basisu_source: Option<u64> = .None
-        let ext_opt = item.opt_field("extensions") catch { b => fail wrap_json_bad(b) }
-        if ext_opt is .Some(ec) {
+        if opt_extensions_obj(item, limits)? is .Some(ec) {
             let b_opt = ec.opt_field("KHR_texture_basisu") catch { b => fail wrap_json_bad(b) }
             if b_opt is .Some(bc) {
                 require_object(bc, "KHR_texture_basisu must be an object")?
-                basisu_source = bc.opt_u64("source") catch { b => fail wrap_json_bad(b) }
+                check_unique_keys(bc, limits)?
+                let bs_opt = bc.opt_u64("source") catch { b => fail wrap_json_bad(b) }
+                let .Some(bs) = bs_opt else {
+                    fail Error.new(.MissingField, "KHR_texture_basisu missing required source", bc.offset())
+                }
+                basisu_source = .Some(bs)
+            }
+            let w_opt = ec.opt_field("EXT_texture_webp") catch { b => fail wrap_json_bad(b) }
+            if w_opt is .Some(wc) {
+                require_object(wc, "EXT_texture_webp must be an object")?
+                check_unique_keys(wc, limits)?
+                let _ = wc.opt_u64("source") catch { b => fail wrap_json_bad(b) }
             }
         }
         let extensions_json = opt_raw_json(item, "extensions")?
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Texture { name, sampler, source, basisu_source, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "textures must not be empty", arr.offset())?
     out
 }
 
@@ -594,6 +642,7 @@ fn parse_materials(root: std.json.Cursor, limits: Limits) -> Vec<Material> fails
             alpha_mode, alpha_cutoff, double_sided, ext, extensions_json, extras_json,
         })
     }
+    require_non_empty(out.len(), "materials must not be empty", arr.offset())?
     out
 }
 
@@ -614,9 +663,13 @@ fn parse_cameras(root: std.json.Cursor, limits: Limits) -> Vec<Camera> fails { E
         let .Some(type_str) = type_opt else { fail Error.new(.MissingField, "camera missing type", item.offset()) }
         let kind: CameraKind = match type_str {
             "perspective" => {
+                if (item.opt_field("orthographic") catch { b => fail wrap_json_bad(b) }) is .Some(_) {
+                    fail Error.new(.InvalidValue, "perspective camera must not specify orthographic", item.offset())
+                }
                 let p_opt = item.opt_field("perspective") catch { b => fail wrap_json_bad(b) }
                 let .Some(pc) = p_opt else { fail Error.new(.MissingField, "perspective camera missing perspective object", item.offset()) }
                 require_object(pc, "camera.perspective must be an object")?
+                check_unique_keys(pc, limits)?
                 let aspect_ratio = pc.opt_f64("aspectRatio") catch { b => fail wrap_json_bad(b) }
                 let yfov_opt = pc.opt_f64("yfov") catch { b => fail wrap_json_bad(b) }
                 let .Some(yfov) = yfov_opt else { fail Error.new(.MissingField, "perspective camera missing yfov", pc.offset()) }
@@ -637,9 +690,13 @@ fn parse_cameras(root: std.json.Cursor, limits: Limits) -> Vec<Camera> fails { E
                 .Perspective { aspect_ratio, yfov, zfar, znear }
             },
             "orthographic" => {
+                if (item.opt_field("perspective") catch { b => fail wrap_json_bad(b) }) is .Some(_) {
+                    fail Error.new(.InvalidValue, "orthographic camera must not specify perspective", item.offset())
+                }
                 let o_opt = item.opt_field("orthographic") catch { b => fail wrap_json_bad(b) }
                 let .Some(oc) = o_opt else { fail Error.new(.MissingField, "orthographic camera missing orthographic object", item.offset()) }
                 require_object(oc, "camera.orthographic must be an object")?
+                check_unique_keys(oc, limits)?
                 let xmag_opt = oc.opt_f64("xmag") catch { b => fail wrap_json_bad(b) }
                 let .Some(xmag) = xmag_opt else { fail Error.new(.MissingField, "orthographic camera missing xmag", oc.offset()) }
                 let ymag_opt = oc.opt_f64("ymag") catch { b => fail wrap_json_bad(b) }
@@ -663,6 +720,7 @@ fn parse_cameras(root: std.json.Cursor, limits: Limits) -> Vec<Camera> fails { E
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Camera { name, kind, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "cameras must not be empty", arr.offset())?
     out
 }
 
@@ -684,10 +742,12 @@ fn parse_skins(root: std.json.Cursor, limits: Limits) -> Vec<Skin> fails { Error
         let joints_opt = item.opt_field("joints") catch { b => fail wrap_json_bad(b) }
         let .Some(jc) = joints_opt else { fail Error.new(.MissingField, "skin missing joints array", item.offset()) }
         let joints = parse_u64_vec(jc, limits)?
+        require_non_empty(joints.len(), "skin.joints must not be empty", jc.offset())?
         let extensions_json = opt_raw_json(item, "extensions")?
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Skin { name, inverse_bind_matrices, skeleton, joints, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "skins must not be empty", arr.offset())?
     out
 }
 
@@ -755,15 +815,38 @@ fn parse_animations(root: std.json.Cursor, limits: Limits) -> Vec<Animation> fai
                 "rotation" => .Rotation,
                 "scale" => .Scale,
                 "weights" => .Weights,
+                "pointer" => .Pointer,
                 _ => fail Error.new(.InvalidValue, "unsupported animation target.path", tc.offset()),
             }
-            channels.push(AnimationChannel { sampler, target_node, target_path })
+            let target_pointer: Option<str> = .None
+            if opt_extensions_obj(tc, limits)? is .Some(tec) {
+                let ptr_ext_opt = tec.opt_field("KHR_animation_pointer") catch { b => fail wrap_json_bad(b) }
+                if ptr_ext_opt is .Some(pec) {
+                    require_object(pec, "KHR_animation_pointer must be an object")?
+                    check_unique_keys(pec, limits)?
+                    let ptr_opt = pec.opt_str("pointer") catch { b => fail wrap_json_bad(b) }
+                    let .Some(ptr_str) = ptr_opt else {
+                        fail Error.new(.MissingField, "KHR_animation_pointer missing required pointer string", pec.offset())
+                    }
+                    target_pointer = .Some(ptr_str)
+                }
+            }
+            let target_extensions_json = opt_raw_json(tc, "extensions")?
+            let target_extras_json = opt_raw_json(tc, "extras")?
+            let extensions_json = opt_raw_json(ci, "extensions")?
+            let extras_json = opt_raw_json(ci, "extras")?
+            channels.push(AnimationChannel {
+                sampler, target_node, target_path, target_pointer,
+                target_extensions_json, target_extras_json,
+                extensions_json, extras_json,
+            })
         }
 
         let extensions_json = opt_raw_json(item, "extensions")?
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Animation { name, samplers, channels, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "animations must not be empty", arr.offset())?
     out
 }
 
@@ -825,31 +908,41 @@ fn parse_meshes(root: std.json.Cursor, limits: Limits) -> Vec<Mesh> fails { Erro
                     check_limit(targets.len(), limits, "too many morph targets", tobj.offset())?
                     targets.push(parse_attr_map(tobj, limits)?)
                 }
+                require_non_empty(targets.len(), "primitive.targets must not be empty", tarr.offset())?
             }
             let variant_mappings: Vec<VariantMapping> = []
             let draco: Option<DracoCompression> = .None
-            let ext_opt = pitem.opt_field("extensions") catch { b => fail wrap_json_bad(b) }
-            if ext_opt is .Some(ec) {
+            if opt_extensions_obj(pitem, limits)? is .Some(ec) {
                 let mv_opt = ec.opt_field("KHR_materials_variants") catch { b => fail wrap_json_bad(b) }
                 if mv_opt is .Some(mvc) {
+                    require_object(mvc, "primitive KHR_materials_variants must be an object")?
+                    check_unique_keys(mvc, limits)?
                     let maps_opt = mvc.opt_field("mappings") catch { b => fail wrap_json_bad(b) }
-                    if maps_opt is .Some(marr) {
-                        require_array(marr, "mappings must be an array")?
-                        let mcur = marr
-                        loop {
-                            let mnext = mcur.next_elem() catch { b => fail wrap_json_bad(b) }
-                            let .Some(mi) = mnext else { break }
-                            let mat_opt = mi.opt_u64("material") catch { b => fail wrap_json_bad(b) }
-                            let .Some(mat_id) = mat_opt else { fail Error.new(.MissingField, "variant mapping missing material", mi.offset()) }
-                            let vs_opt = mi.opt_field("variants") catch { b => fail wrap_json_bad(b) }
-                            let .Some(vc) = vs_opt else { fail Error.new(.MissingField, "variant mapping missing variants", mi.offset()) }
-                            variant_mappings.push(VariantMapping { material: mat_id, variants: parse_u64_vec(vc, limits)? })
-                        }
+                    let .Some(marr) = maps_opt else {
+                        fail Error.new(.MissingField, "KHR_materials_variants missing required mappings", mvc.offset())
                     }
+                    require_array(marr, "mappings must be an array")?
+                    let mcur = marr
+                    loop {
+                        let mnext = mcur.next_elem() catch { b => fail wrap_json_bad(b) }
+                        let .Some(mi) = mnext else { break }
+                        check_limit(variant_mappings.len(), limits, "too many variant mappings", mi.offset())?
+                        require_object(mi, "variant mapping must be an object")?
+                        check_unique_keys(mi, limits)?
+                        let mat_opt = mi.opt_u64("material") catch { b => fail wrap_json_bad(b) }
+                        let .Some(mat_id) = mat_opt else { fail Error.new(.MissingField, "variant mapping missing material", mi.offset()) }
+                        let vs_opt = mi.opt_field("variants") catch { b => fail wrap_json_bad(b) }
+                        let .Some(vc) = vs_opt else { fail Error.new(.MissingField, "variant mapping missing variants", mi.offset()) }
+                        let v_ids = parse_u64_vec(vc, limits)?
+                        require_non_empty(v_ids.len(), "variant mapping variants must not be empty", vc.offset())?
+                        variant_mappings.push(VariantMapping { material: mat_id, variants: v_ids })
+                    }
+                    require_non_empty(variant_mappings.len(), "KHR_materials_variants.mappings must not be empty", marr.offset())?
                 }
                 let dr_opt = ec.opt_field("KHR_draco_mesh_compression") catch { b => fail wrap_json_bad(b) }
                 if dr_opt is .Some(dc) {
                     require_object(dc, "KHR_draco_mesh_compression must be an object")?
+                    check_unique_keys(dc, limits)?
                     let bv_opt = dc.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
                     let .Some(bv_id) = bv_opt else { fail Error.new(.MissingField, "draco missing bufferView", dc.offset()) }
                     let da_opt = dc.opt_field("attributes") catch { b => fail wrap_json_bad(b) }
@@ -861,12 +954,18 @@ fn parse_meshes(root: std.json.Cursor, limits: Limits) -> Vec<Mesh> fails { Erro
             let extras_json = opt_raw_json(pitem, "extras")?
             primitives.push(Primitive { attributes, indices, material, mode, targets, variant_mappings, draco, extensions_json, extras_json })
         }
+        require_non_empty(primitives.len(), "mesh.primitives must not be empty", prims_arr.offset())?
         let weights_opt = item.opt_field("weights") catch { b => fail wrap_json_bad(b) }
-        let weights = if weights_opt is .Some(wc) { parse_f64_vec(wc, limits.max_items)? } else { [] }
+        let weights: Vec<f64> = if weights_opt is .Some(wc) {
+            let wv = parse_f64_vec(wc, limits.max_items)?
+            require_non_empty(wv.len(), "mesh.weights must not be empty", wc.offset())?
+            wv
+        } else { [] }
         let extensions_json = opt_raw_json(item, "extensions")?
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Mesh { name, primitives, weights, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "meshes must not be empty", arr.offset())?
     out
 }
 
@@ -887,7 +986,11 @@ fn parse_nodes(root: std.json.Cursor, limits: Limits) -> Vec<Node> fails { Error
         let camera = item.opt_u64("camera") catch { b => fail wrap_json_bad(b) }
         let skin = item.opt_u64("skin") catch { b => fail wrap_json_bad(b) }
         let children_opt = item.opt_field("children") catch { b => fail wrap_json_bad(b) }
-        let children = if children_opt is .Some(cc) { parse_u64_vec(cc, limits)? } else { [] }
+        let children: Vec<u64> = if children_opt is .Some(cc) {
+            let cv = parse_u64_vec(cc, limits)?
+            require_non_empty(cv.len(), "node.children must not be empty", cc.offset())?
+            cv
+        } else { [] }
 
         let has_trs = false
         let translation: [f64; 3] = [0.0, 0.0, 0.0]
@@ -931,7 +1034,14 @@ fn parse_nodes(root: std.json.Cursor, limits: Limits) -> Vec<Node> fails { Error
             ])
         }
         let weights_opt = item.opt_field("weights") catch { b => fail wrap_json_bad(b) }
-        let weights = if weights_opt is .Some(wc) { parse_f64_vec(wc, limits.max_items)? } else { [] }
+        let weights: Vec<f64> = if weights_opt is .Some(wc) {
+            if mesh is .None {
+                fail Error.new(.InvalidValue, "node.weights requires node.mesh", wc.offset())
+            }
+            let wv = parse_f64_vec(wc, limits.max_items)?
+            require_non_empty(wv.len(), "node.weights must not be empty", wc.offset())?
+            wv
+        } else { [] }
 
         let light: Option<u64> = .None
         let visible = true
@@ -955,6 +1065,7 @@ fn parse_nodes(root: std.json.Cursor, limits: Limits) -> Vec<Node> fails { Error
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Node { name, mesh, camera, skin, light, visible, children, translation, rotation, scale, matrix, weights, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "nodes must not be empty", arr.offset())?
     out
 }
 
@@ -972,10 +1083,15 @@ fn parse_scenes(root: std.json.Cursor, limits: Limits) -> Vec<Scene> fails { Err
         check_unique_keys(item, limits)?
         let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
         let nodes_opt = item.opt_field("nodes") catch { b => fail wrap_json_bad(b) }
-        let nodes = if nodes_opt is .Some(nc) { parse_u64_vec(nc, limits)? } else { [] }
+        let nodes: Vec<u64> = if nodes_opt is .Some(nc) {
+            let nv = parse_u64_vec(nc, limits)?
+            require_non_empty(nv.len(), "scene.nodes must not be empty", nc.offset())?
+            nv
+        } else { [] }
         let extensions_json = opt_raw_json(item, "extensions")?
         let extras_json = opt_raw_json(item, "extras")?
         out.push(Scene { name, nodes, extensions_json, extras_json })
     }
+    require_non_empty(out.len(), "scenes must not be empty", arr.offset())?
     out
 }

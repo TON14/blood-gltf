@@ -70,7 +70,7 @@ test "spec: rejects duplicate JSON keys and primitive restart index sentinel" {
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 255u8, 0u8,
     ]
-    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12,"target":34962},{"buffer":0,"byteOffset":12,"byteLength":3,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5121,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12,"target":34962},{"buffer":0,"byteOffset":12,"byteLength":3,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3","min":[0,0,0],"max":[0,0,0]},{"bufferView":1,"componentType":5121,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#
     let doc = parse(std.bytes.of_str(json).view_of(), limits)?
     let kp: Option<Error.Kind> = try {
         validate_mesh_indices_bin(doc, bin.view_of(), 0, limits)?
@@ -89,9 +89,13 @@ test "spec: rejects PBR factors out of [0,1], duplicate scene roots, and target 
     let k2: Option<Error.Kind> = try { let _ = parse(bad_root.view_of(), limits)?; .None } catch { e => .Some(e.kind) }
     assert k2 is .Some(.InvalidValue)
 
-    let bad_tgt = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12,"target":34962},{"buffer":0,"byteOffset":12,"byteLength":6,"target":34962}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#)
-    let k3: Option<Error.Kind> = try { let _ = parse(bad_tgt.view_of(), limits)?; .None } catch { e => .Some(e.kind) }
-    assert k3 is .Some(.InvalidValue)
+    let bad_tgt = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12,"target":34962},{"buffer":0,"byteOffset":12,"byteLength":6,"target":34962}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3","min":[0,0,0],"max":[0,0,0]},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#)
+    let k3: Option<(Error.Kind, str)> = try { let _ = parse(bad_tgt.view_of(), limits)?; .None } catch { e => .Some((e.kind, e.message)) }
+    if k3 is .Some((kind, msg)) {
+        assert kind == .InvalidValue && msg.contains("ARRAY_BUFFER")
+    } else {
+        assert false
+    }
 }
 
 test "accessor: MAT2 u8 column padding matches glTF 2.0 §3.6.2.4" {
@@ -208,8 +212,595 @@ test "animate: rejects NaN sample time and non-monotonic intervals" {
     assert k2 is .Some(.InvalidValue)
 }
 
-test "accessor: rejects truncated MAT2 u8 bufferView matching §3.6.2.4 8-byte padded size" {
-    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5121,"count":1,"type":"MAT2"}]}"#
-    let k: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(json).view_of(), Limits.default())?; .None } catch { e => .Some(e.kind) }
+test "accessor: rejects truncated MAT2 u8 bufferView matching §3.6.2.4 tight last element" {
+    let limits = Limits.default()
+    assert accessor_elem_size(.Mat2, .UnsignedByte) is .Some(8)
+    assert accessor_tight_elem_size(.Mat2, .UnsignedByte) is .Some(6)
+    assert accessor_elem_size(.Mat3, .UnsignedByte) is .Some(12)
+    assert accessor_tight_elem_size(.Mat3, .UnsignedByte) is .Some(11)
+    assert accessor_elem_size(.Mat3, .UnsignedShort) is .Some(24)
+    assert accessor_tight_elem_size(.Mat3, .UnsignedShort) is .Some(22)
+
+    let bad4 = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":5}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":5}],"accessors":[{"bufferView":0,"componentType":5121,"count":1,"type":"MAT2"}]}"#
+    let k: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad4).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
     assert k is .Some(.BufferOverflow)
+
+    // Exact tight length 6 passes for 1 MAT2 u8, and reads cleanly.
+    let ok6 = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":6}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":6}],"accessors":[{"bufferView":0,"componentType":5121,"count":1,"type":"MAT2"}]}"#
+    let doc6 = parse(std.bytes.of_str(ok6).view_of(), limits)?
+    let bufs6: Vec<Vec<u8>> = [[1u8, 2u8, 0u8, 0u8, 3u8, 4u8]]
+    let m6 = accessor_mat2_in(doc6, bufs6.view_of(), 0, limits)?
+    assert m6.len() == 1 && m6[0][0] == 1.0 && m6[0][3] == 4.0
+
+    // MAT3 u8 count=2 at non-4-aligned byteOffset=30 with tight length 23 passes (§3.6.2.4).
+    let ok_mat3 = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":53}],"bufferViews":[{"buffer":0,"byteOffset":30,"byteLength":23}],"accessors":[{"bufferView":0,"componentType":5121,"count":2,"type":"MAT3"}]}"#
+    let _ = parse(std.bytes.of_str(ok_mat3).view_of(), limits)?
+}
+
+test "stage2: strict version, empty entity, byteOffset dep, extensions, matrix, bv sharing, lights" {
+    let limits = Limits.default()
+
+    // Strict ASCII major.minor without leading zeros, signs, or whitespace
+    let bad_vers: Vec<str> = [
+        r#"{"asset":{"version":"02.0"}}"#,
+        r#"{"asset":{"version":"2.00"}}"#,
+        r#"{"asset":{"version":"+2.0"}}"#,
+        r#"{"asset":{"version":"2.0 "}}"#,
+    ]
+    for i in 0..bad_vers.len() {
+        let kv: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_vers[i]).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+        assert kv is .Some(.UnsupportedVersion)
+    }
+
+    // EMPTY_ENTITY and byteOffset without bufferView
+    let empties: Vec<str> = [
+        r#"{"asset":{"version":"2.0"},"nodes":[]}"#,
+        r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[]}]}"#,
+        r#"{"asset":{"version":"2.0"},"extensionsUsed":[]}"#,
+        r#"{"asset":{"version":"2.0"},"accessors":[{"byteOffset":0,"type":"VEC3","componentType":5126,"count":1}]}"#,
+    ]
+    for i in 0..empties.len() {
+        let ke: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(empties[i]).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+        assert ke is .Some(.InvalidValue)
+    }
+
+    // extensionsRequired must be declared in extensionsUsed
+    let req_only = r#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"]}"#
+    let kr: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(req_only).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert kr is .Some(.InvalidValue)
+
+    // Nested duplicate keys inside extras
+    let nest_dup = r#"{"asset":{"version":"2.0"},"extras":{"a":{"x":1,"x":2}}}"#
+    let kn: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(nest_dup).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert kn is .Some(.DuplicateKey)
+
+    // Animated node cannot specify matrix
+    let anim_mat = r#"{"asset":{"version":"2.0"},"nodes":[{"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],"accessors":[{"type":"SCALAR","componentType":5126,"count":2,"min":[0],"max":[1]},{"type":"VEC3","componentType":5126,"count":2}],"animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"node":0,"path":"scale"}}]}]}"#
+    let ka: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(anim_mat).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert ka is .Some(.InvalidValue)
+
+    // Distinct vertex accessors sharing a bufferView without byteStride must fail; same accessor twice succeeds.
+    let shared_distinct = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":72}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":72}],"accessors":[{"bufferView":0,"byteOffset":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]},{"bufferView":0,"byteOffset":36,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}]}"#
+    let ksd: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(shared_distinct).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert ksd is .Some(.InvalidValue)
+
+    let shared_same = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"byteOffset":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0}}]}]}"#
+    let _ = parse(std.bytes.of_str(shared_same).view_of(), limits)?
+
+    // KHR_lights_punctual: spot without spot object, directional with range
+    let spot_missing = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"spot"}]}}}"#
+    let ksm: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(spot_missing).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert ksm is .Some(.MissingField)
+
+    let dir_range = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"directional","range":5.0}]}}}"#
+    let kdr: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(dir_range).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert kdr is .Some(.InvalidValue)
+
+    // Relative URI "./" collapsing
+    assert sanitize_relative_uri("./chair_fabric_normal.png")? == "chair_fabric_normal.png"
+    assert sanitize_relative_uri("textures/./albedo.png")? == "textures/albedo.png"
+    let kdot: Option<Error.Kind> = try { let _ = sanitize_relative_uri("./.")?; .None } catch { e => .Some(e.kind) }
+    assert kdot is .Some(.InvalidUri)
+}
+
+test "stage3: KHR_animation_pointer parse, validate, and round-trip" {
+    let limits = Limits.default()
+    let valid_json = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"materials":[{"pbrMetallicRoughness":{}}],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126},{"count":2,"type":"SCALAR","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor","customProperty":true}}},"sampler":0},{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/roughnessFactor"}}},"sampler":1}],"samplers":[{"input":0,"output":1},{"input":0,"output":2}]}]}"#
+    let doc = parse(std.bytes.of_str(valid_json).view_of(), limits)?
+    assert doc.animations[0].channels[0].target_path == .Pointer
+    assert doc.animations[0].channels[0].target_node is .None
+    if doc.animations[0].channels[0].target_pointer is .Some(ptr0) {
+        assert ptr0 == "/materials/0/pbrMetallicRoughness/baseColorFactor"
+    } else {
+        assert false
+    }
+
+    // Round-trip through encode_document and mutate target_pointer
+    doc.animations[0].channels[0].target_pointer = .Some("/materials/0/emissiveFactor")
+    let enc = encode_document(doc)?
+    let doc2 = parse(enc.view_of(), limits)?
+    if doc2.animations[0].channels[0].target_pointer is .Some(ptr2) {
+        assert ptr2 == "/materials/0/emissiveFactor"
+    } else {
+        assert false
+    }
+
+    // Missing extension declaration
+    let miss_ext = r#"{"asset":{"version":"2.0"},"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer"},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k1: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(miss_ext).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k1 is .Some(.UnsupportedExtension)
+
+    // Invalid target.node on pointer channel
+    let bad_node = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"nodes":[{}],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"node":0,"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/nodes/0/rotation"}}},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k2: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_node).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k2 is .Some(.InvalidValue)
+
+    // Invalid target.path when extension is present
+    let bad_path = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"nodes":[{}],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC3","componentType":5126}],"animations":[{"channels":[{"target":{"node":0,"path":"translation","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor"}}},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k3: Option<(Error.Kind, str)> = try { let _ = parse(std.bytes.of_str(bad_path).view_of(), limits)?; .None } catch { e => .Some((e.kind, e.message)) }
+    if k3 is .Some((kind, msg)) {
+        assert kind == .InvalidValue && msg.contains("KHR_animation_pointer")
+    } else {
+        assert false
+    }
+
+    // Missing pointer string
+    let miss_ptr = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{}}},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k4: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(miss_ptr).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k4 is .Some(.MissingField)
+
+    // Pointer syntax missing leading '/' and bad '~' escape
+    let bad_syn = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"materials/0/pbrMetallicRoughness/baseColorFactor"}}},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k5: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_syn).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k5 is .Some(.InvalidValue)
+
+    let bad_esc = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/extras/a~2b"}}},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k5b: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_esc).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k5b is .Some(.InvalidValue)
+
+    // Unexpected extension location on channel instead of channel.target
+    let bad_loc = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer"},"sampler":0,"extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor"}}}],"samplers":[{"input":0,"output":1}]}]}"#
+    let k6: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_loc).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k6 is .Some(.InvalidValue)
+
+    // Duplicate pointer targets are permitted to match official Khronos glTF-Validator & AnimationPointerUVs
+    let dup_ptr = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor"}}},"sampler":0},{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor"}}},"sampler":0}],"samplers":[{"input":0,"output":1}]}]}"#
+    let dup_doc = parse(std.bytes.of_str(dup_ptr).view_of(), limits)?
+    assert dup_doc.animations[0].channels.len() == 2
+
+    // Output count mismatch for CUBICSPLINE pointer channel
+    let bad_cnt = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],"accessors":[{"count":2,"type":"SCALAR","componentType":5126,"min":[0],"max":[1]},{"count":2,"type":"VEC4","componentType":5126}],"animations":[{"channels":[{"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor"}}},"sampler":0}],"samplers":[{"input":0,"output":1,"interpolation":"CUBICSPLINE"}]}]}"#
+    let k8: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_cnt).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k8 is .Some(.InvalidValue)
+}
+
+test "stage3: encode_document regenerates mutated typed extensions and preserves unknown keys" {
+    let limits = Limits.default()
+    let json = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual","KHR_materials_variants","KHR_node_visibility","KHR_materials_clearcoat","KHR_materials_ior","KHR_texture_transform","VENDOR_custom"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","intensity":5.0}]},"KHR_materials_variants":{"variants":[{"name":"Day"}]},"VENDOR_custom":{"keep":true,"n":7}},"textures":[{}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":[0.1,0.2],"scale":[2.0,2.0]},"VENDOR_custom":{"uv":1}}}},"extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.2},"KHR_materials_ior":{"ior":1.6},"VENDOR_custom":{"mat":9}}}],"nodes":[{"extensions":{"KHR_lights_punctual":{"light":0},"KHR_node_visibility":{"visible":true},"VENDOR_custom":{"node":3}}}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), limits)?
+
+    // Mutate typed fields and clear ior to .None
+    doc.nodes[0].visible = false
+    doc.lights[0].intensity = 42.0
+    doc.material_variants[0].name = "Dusk"
+    let cc_next: Option<Clearcoat> = if doc.materials[0].ext.clearcoat is .Some(cc) {
+        let updated_cc = cc.clone()
+        updated_cc.factor = 0.85
+        .Some(updated_cc)
+    } else {
+        assert false
+        .None
+    }
+    doc.materials[0].ext.clearcoat = cc_next
+    doc.materials[0].ext.ior = .None
+    let ti_next: Option<TextureInfo> = if doc.materials[0].pbr.base_color_texture is .Some(ti) {
+        let updated_ti = ti.clone()
+        if updated_ti.transform is .Some(tt) {
+            let updated_tt = tt
+            updated_tt.offset = [0.25, 0.75]
+            updated_ti.transform = .Some(updated_tt)
+        } else {
+            assert false
+        }
+        .Some(updated_ti)
+    } else {
+        assert false
+        .None
+    }
+    doc.materials[0].pbr.base_color_texture = ti_next
+
+    let enc = encode_document(doc)?
+    let doc2 = parse(enc.view_of(), limits)?
+    assert !doc2.nodes[0].visible
+    assert doc2.lights[0].intensity == 42.0
+    assert doc2.material_variants[0].name == "Dusk"
+    if doc2.materials[0].ext.clearcoat is .Some(cc2) {
+        assert cc2.factor == 0.85
+    } else {
+        assert false
+    }
+    assert doc2.materials[0].ext.ior is .None
+    if doc2.materials[0].extensions_json is .Some(mej) {
+        assert !mej.contains("KHR_materials_ior")
+        assert mej.contains("VENDOR_custom")
+    } else {
+        assert false
+    }
+    if doc2.extensions_json is .Some(rej) {
+        assert rej.contains("VENDOR_custom")
+    } else {
+        assert false
+    }
+    if doc2.nodes[0].extensions_json is .Some(nej) {
+        assert nej.contains("VENDOR_custom")
+    } else {
+        assert false
+    }
+    if doc2.materials[0].pbr.base_color_texture is .Some(ti2) {
+        if ti2.transform is .Some(tt2) {
+            assert tt2.offset[0] == 0.25 && tt2.offset[1] == 0.75
+        } else {
+            assert false
+        }
+        if ti2.extensions_json is .Some(tej) {
+            assert tej.contains("VENDOR_custom")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "stage3: meshopt fallback buffer detection and typed error" {
+    let limits = Limits.default()
+    let b_khr = Buffer { name: .None, byte_length: 16, uri: .None, extensions_json: .Some(r#"{"KHR_meshopt_compression":{"fallback":true}}"#), extras_json: .None }
+    let b_ext = Buffer { name: .None, byte_length: 16, uri: .None, extensions_json: .Some(r#"{"EXT_meshopt_compression":{"fallback":true}}"#), extras_json: .None }
+    let b_no = Buffer { name: .None, byte_length: 16, uri: .None, extensions_json: .Some(r#"{"KHR_meshopt_compression":{"fallback":false}}"#), extras_json: .None }
+    let b_bad = Buffer { name: .None, byte_length: 16, uri: .None, extensions_json: .Some("not-json"), extras_json: .None }
+    assert is_meshopt_fallback_buffer(b_khr)
+    assert is_meshopt_fallback_buffer(b_ext)
+    assert !is_meshopt_fallback_buffer(b_no)
+    assert !is_meshopt_fallback_buffer(b_bad)
+
+    let json = r#"{"asset":{"version":"2.0"},"extensionsUsed":["EXT_meshopt_compression"],"buffers":[{"byteLength":4,"uri":"data:application/octet-stream;base64,AAAAAQ=="},{"byteLength":16,"extensions":{"EXT_meshopt_compression":{"fallback":true}}}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), limits)?
+    let got1: Option<(Error.Kind, str)> = try {
+        let _ = resolve_buffer(doc, [], 1, limits)?
+        .None
+    } catch { e => .Some((e.kind, e.message)) }
+    if got1 is .Some((kind, msg)) {
+        assert kind == .UnsupportedExtension && msg == "meshopt fallback buffer requires external decoder"
+    } else {
+        assert false
+    }
+
+    provide { ResourceLoader.None } {
+        let got2: Option<Error.Kind> = try {
+            let _ = resolve_all_buffers_with(doc, [], limits)?
+            .None
+        } catch { e => .Some(e.kind) }
+        assert got2 is .Some(.UnsupportedExtension)
+    }
+}
+
+fn expect_buf_err(doc: Document, bufs: [Vec<u8>], limits: Limits, want_kind: Error.Kind, want_substr: str) {
+    let got: Option<(Error.Kind, str)> = try {
+        validate_buffers(doc, bufs, limits)?
+        .None
+    } catch { e => .Some((e.kind, e.message)) }
+    if got is .Some((kind, msg)) {
+        assert kind == want_kind && msg.contains(want_substr)
+    } else {
+        assert false
+    }
+}
+
+test "stage3: validate_buffers catches invalid floats, bounds, animation, mesh, and IBM errors" {
+    let limits = Limits.default()
+
+    // 1. ACCESSOR_INVALID_FLOAT (NaN)
+    let nan_buf: Vec<u8> = []
+    push_f32_le(mut nan_buf, std.f32.from_bits(0x7FC00000))
+    let nan_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"SCALAR"}]}"#).view_of(), limits)?
+    let nan_bufs: Vec<Vec<u8>> = [nan_buf]
+    expect_buf_err(nan_doc, nan_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_INVALID_FLOAT")
+
+    // 2. ACCESSOR_MIN_MISMATCH / OUT_OF_MIN_BOUND (float)
+    let mm_buf: Vec<u8> = []
+    push_f32_le(mut mm_buf, -1.0)
+    push_f32_le(mut mm_buf, 2.0)
+    let mm_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":8}],"bufferViews":[{"buffer":0,"byteLength":8}],"accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0.0],"max":[1.0]}]}"#).view_of(), limits)?
+    let mm_bufs: Vec<Vec<u8>> = [mm_buf]
+    expect_buf_err(mm_doc, mm_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND")
+
+    // 3. Animation negative input & non-unit quaternion
+    let anim_buf: Vec<u8> = []
+    push_f32_le(mut anim_buf, -0.5)
+    push_f32_le(mut anim_buf, 1.0)
+    let anim_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":8}],"bufferViews":[{"buffer":0,"byteLength":8}],"accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[-0.5],"max":[1.0]}],"animations":[{"samplers":[{"input":0,"output":0}],"channels":[{"sampler":0,"target":{"path":"weights"}}]}]}"#).view_of(), limits)?
+    let anim_bufs: Vec<Vec<u8>> = [anim_buf]
+    expect_buf_err(anim_doc, anim_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_ANIMATION_INPUT_NEGATIVE")
+
+    // CUBICSPLINE: huge non-unit tangents pass when value quaternion is unit
+    let q_ok: Vec<u8> = []
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 1.0)
+    // key 0: tangent(10,0,0,0), val(0,0,0,1), tangent(0,10,0,0)
+    push_f32_le(mut q_ok, 10.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 1.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 10.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    // key 1: tangent(0,0,5,0), val(0,0,0,1), tangent(0,0,0,5)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 5.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 1.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 0.0)
+    push_f32_le(mut q_ok, 5.0)
+    let q_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"nodes":[{}],"buffers":[{"byteLength":104}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":96}],"accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"bufferView":1,"componentType":5126,"count":6,"type":"VEC4"}],"animations":[{"samplers":[{"input":0,"output":1,"interpolation":"CUBICSPLINE"}],"channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}]}"#).view_of(), limits)?
+    let q_bufs: Vec<Vec<u8>> = [q_ok]
+    validate_buffers(q_doc, q_bufs.view_of(), limits)?
+
+    // Mutate value quaternion to non-unit -> fails
+    let q_bad: Vec<u8> = []
+    for i in 0..q_bufs[0].len() { q_bad.push(q_bufs[0][i]) }
+    let half_bits = std.f32.to_bits(0.5)
+    q_bad[36] = (half_bits & 0xFF).to_u8()
+    q_bad[37] = ((half_bits >> 8) & 0xFF).to_u8()
+    q_bad[38] = ((half_bits >> 16) & 0xFF).to_u8()
+    q_bad[39] = ((half_bits >> 24) & 0xFF).to_u8()
+    let q_bad_bufs: Vec<Vec<u8>> = [q_bad]
+    expect_buf_err(q_doc, q_bad_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION")
+
+    // 4. Non-unit NORMAL & non-clamped COLOR_0
+    let norm_buf: Vec<u8> = []
+    push_f32_le(mut norm_buf, 1.0)
+    push_f32_le(mut norm_buf, 1.0)
+    push_f32_le(mut norm_buf, 1.0)
+    let norm_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"bufferViews":[{"buffer":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3","min":[1,1,1],"max":[1,1,1]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0}}]}]}"#).view_of(), limits)?
+    let norm_bufs: Vec<Vec<u8>> = [norm_buf]
+    expect_buf_err(norm_doc, norm_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_VECTOR3_NON_UNIT")
+
+    let col_buf: Vec<u8> = []
+    push_f32_le(mut col_buf, 1.5)
+    push_f32_le(mut col_buf, 0.0)
+    push_f32_le(mut col_buf, 0.0)
+    let col_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"bufferViews":[{"buffer":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3","min":[1.5,0,0],"max":[1.5,0,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":0}}]}]}"#).view_of(), limits)?
+    let col_bufs: Vec<Vec<u8>> = [col_buf]
+    expect_buf_err(col_doc, col_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_NON_CLAMPED")
+
+    // 5. Invalid IBM bottom row
+    let ibm_buf: Vec<u8> = []
+    for k in 0..16u64 {
+        let v: f32 = if k == 0 || k == 5 || k == 10 { 1.0 } else if k == 15 { 2.0 } else { 0.0 }
+        push_f32_le(mut ibm_buf, v)
+    }
+    let ibm_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"nodes":[{}],"skins":[{"joints":[0],"inverseBindMatrices":0}],"buffers":[{"byteLength":64}],"bufferViews":[{"buffer":0,"byteLength":64}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"MAT4"}]}"#).view_of(), limits)?
+    let ibm_bufs: Vec<Vec<u8>> = [ibm_buf]
+    expect_buf_err(ibm_doc, ibm_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_INVALID_IBM")
+
+    // 6. TANGENT invalid sign (w = 0.0)
+    let tan_buf: Vec<u8> = []
+    push_f32_le(mut tan_buf, 1.0)
+    push_f32_le(mut tan_buf, 0.0)
+    push_f32_le(mut tan_buf, 0.0)
+    push_f32_le(mut tan_buf, 0.0)
+    let tan_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteLength":16}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC4"}],"meshes":[{"primitives":[{"attributes":{"TANGENT":0}}]}]}"#).view_of(), limits)?
+    let tan_bufs: Vec<Vec<u8>> = [tan_buf]
+    expect_buf_err(tan_doc, tan_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_INVALID_SIGN")
+
+    // 7. Integer min/max mismatch
+    let int_buf: Vec<u8> = [2u8, 5u8, 0u8, 0u8]
+    let int_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteLength":2}],"accessors":[{"bufferView":0,"componentType":5121,"count":2,"type":"SCALAR","min":[3],"max":[5]}]}"#).view_of(), limits)?
+    let int_bufs: Vec<Vec<u8>> = [int_buf]
+    expect_buf_err(int_doc, int_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND")
+
+    // 8. JOINTS OOB, duplicate joint with non-zero weight, and negative weight
+    let j_oob: Vec<u8> = [
+        2u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x80u8, 0x3Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let j_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"nodes":[{"children":[1]},{},{"mesh":0,"skin":0}],"skins":[{"joints":[0,1]}],"buffers":[{"byteLength":20}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4},{"buffer":0,"byteOffset":4,"byteLength":16}],"accessors":[{"bufferView":0,"componentType":5121,"count":1,"type":"VEC4"},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC4"}],"meshes":[{"primitives":[{"attributes":{"JOINTS_0":0,"WEIGHTS_0":1},"mode":0}]}]}"#).view_of(), limits)?
+    let j_oob_bufs: Vec<Vec<u8>> = [j_oob]
+    expect_buf_err(j_doc, j_oob_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_JOINTS_INDEX_OOB")
+
+    let j_dup: Vec<u8> = [
+        1u8, 1u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0x3Fu8, 0u8, 0u8, 0u8, 0x3Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let j_dup_bufs: Vec<Vec<u8>> = [j_dup]
+    expect_buf_err(j_doc, j_dup_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_JOINTS_INDEX_DUPLICATE")
+
+    let j_neg: Vec<u8> = [0u8, 1u8, 0u8, 0u8]
+    push_f32_le(mut j_neg, -0.5)
+    push_f32_le(mut j_neg, 1.5)
+    push_f32_le(mut j_neg, 0.0)
+    push_f32_le(mut j_neg, 0.0)
+    let j_neg_bufs: Vec<Vec<u8>> = [j_neg]
+    expect_buf_err(j_doc, j_neg_bufs.view_of(), limits, .InvalidValue, "ACCESSOR_WEIGHTS_NEGATIVE")
+
+    // 9. Missing non-fallback buffer fails loudly with OutOfBounds; fallback & meshopt skip cleanly
+    expect_buf_err(ibm_doc, [], limits, .OutOfBounds, "missing from resolved buffers")
+
+    let fb_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_meshopt_compression"],"buffers":[{"byteLength":16,"extensions":{"KHR_meshopt_compression":{"fallback":true}}}],"bufferViews":[{"buffer":0,"byteLength":16}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC4"}]}"#).view_of(), limits)?
+    validate_buffers(fb_doc, [], limits)?
+
+    // 10. Unvalidated Document with OOB channel sampler or COLOR_0 accessor fails OutOfBounds (no panic)
+    let oob_anim = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"accessors":[{"type":"SCALAR","componentType":5126,"count":1,"min":[0],"max":[0]}],"animations":[{"samplers":[{"input":0,"output":0}],"channels":[{"sampler":0,"target":{"path":"weights"}}]}]}"#).view_of(), limits)?
+    oob_anim.animations[0].channels[0].sampler = 99
+    expect_buf_err(oob_anim, [], limits, .OutOfBounds, "sampler index")
+
+    let oob_col = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"accessors":[{"type":"VEC3","componentType":5126,"count":1,"min":[0,0,0],"max":[0,0,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":0}}]}]}"#).view_of(), limits)?
+    oob_col.meshes[0].primitives[0].attributes[1].accessor = 99
+    expect_buf_err(oob_col, [], limits, .OutOfBounds, "accessor index")
+}
+
+test "stage3: validate_buffers accepts official Box.glb, Duck.glb, CesiumMan.glb, RiggedSimple.glb" {
+    provide { std.sys.SystemFs } {
+        let limits = Limits.default()
+        let paths: Vec<str> = [
+            "testdata/Box.glb",
+            "testdata/BoxInterleaved.glb",
+            "testdata/Duck.glb",
+            "testdata/CesiumMan.glb",
+            "testdata/RiggedSimple.glb",
+            "testdata/InterpolationTest.glb",
+            "testdata/AnimatedMorphCube.glb",
+        ]
+        for i in 0..paths.len() {
+            let raw = std.sys.Fs.read(paths[i])?
+            let (doc, bin) = parse_glb_document(raw.view_of(), limits)?
+            let bufs: Vec<Vec<u8>> = [bin]
+            validate_buffers(doc, bufs.view_of(), limits)?
+            for img_i in 0..doc.images.len() {
+                let (mime, img_bytes) = resolve_image_in(doc, bufs.view_of(), img_i, limits)?
+                validate_image_bytes(mime, img_bytes.view_of())?
+            }
+        }
+    }
+}
+
+test "stage3: validate_image_bytes validates PNG, JPEG, WebP, KTX2 containers" {
+    // Minimal PNG: signature + 13-byte IHDR + 0-byte IEND
+    let ok_png: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 'I', 'H', 'D', 'R',
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 8u8, 2u8, 0u8, 0u8, 0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 'I', 'E', 'N', 'D',
+        0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+    ]
+    validate_image_bytes(.Some("image/png"), ok_png.view_of())?
+
+    // Truncated PNG (png_eos fixture bytes)
+    let eos_png: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 'I', 'H', 'D', 'R',
+    ]
+    let e_png: Option<Error.Kind> = try { validate_image_bytes(.Some("image/png"), eos_png.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_png is .Some(.Truncated)
+
+    // Minimal valid JPEG: SOI + SOS + scan byte + EOI
+    let ok_jpg: Vec<u8> = [
+        0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x42u8, 0xFFu8, 0xD9u8,
+    ]
+    validate_image_bytes(.Some("image/jpeg"), ok_jpg.view_of())?
+
+    // Invalid JPEG (invalid_image_data.jpg fixture bytes)
+    let bad_jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let e_jpg: Option<Error.Kind> = try { validate_image_bytes(.Some("image/jpeg"), bad_jpg.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_jpg is .Some(.InvalidValue)
+
+    // Truncated JPEG missing EOI
+    let trunc_jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x42u8]
+    let e_tj: Option<Error.Kind> = try { validate_image_bytes(.Some("image/jpeg"), trunc_jpg.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_tj is .Some(.Truncated)
+
+    // Empty image stream
+    let e_empty: Option<Error.Kind> = try { validate_image_bytes(.None, [])?; .None } catch { e => .Some(e.kind) }
+    assert e_empty is .Some(.Truncated)
+
+    // Trailing bytes after valid zero-length PNG IEND are accepted (matching glTF-Asset-Generator & glTF-Validator);
+    // a non-zero-length IEND chunk is rejected.
+    let trail_png: Vec<u8> = []
+    for i in 0..ok_png.len() { trail_png.push(ok_png[i]) }
+    trail_png.push(0x01u8)
+    validate_image_bytes(.Some("image/png"), trail_png.view_of())?
+
+    let bad_iend: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 'I', 'H', 'D', 'R',
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 8u8, 2u8, 0u8, 0u8, 0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 'I', 'E', 'N', 'D', 0x00u8,
+        0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+    ]
+    let e_bi: Option<Error.Kind> = try { validate_image_bytes(.Some("image/png"), bad_iend.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_bi is .Some(.InvalidValue)
+
+    // WebP valid + invalid magic (explicit MIME and sniffed)
+    let ok_webp: Vec<u8> = [
+        'R', 'I', 'F', 'F', 0x10u8, 0u8, 0u8, 0u8,
+        'W', 'E', 'B', 'P', 'V', 'P', '8', 'L',
+    ]
+    validate_image_bytes(.Some("image/webp"), ok_webp.view_of())?
+    validate_image_bytes(.None, ok_webp.view_of())?
+    let bad_webp: Vec<u8> = [
+        'R', 'I', 'F', 'F', 0x10u8, 0u8, 0u8, 0u8,
+        'W', 'E', 'B', 'P', 'X', 'X', 'X', 'X',
+    ]
+    let e_wb1: Option<Error.Kind> = try { validate_image_bytes(.Some("image/webp"), bad_webp.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_wb1 is .Some(.InvalidValue)
+    let e_wb2: Option<Error.Kind> = try { validate_image_bytes(.None, bad_webp.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_wb2 is .Some(.InvalidValue)
+
+    // KTX2 valid + invalid magic (explicit MIME and sniffed)
+    let ok_ktx2: Vec<u8> = [
+        0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8,
+        0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+    ]
+    validate_image_bytes(.Some("image/ktx2"), ok_ktx2.view_of())?
+    validate_image_bytes(.None, ok_ktx2.view_of())?
+    let bad_ktx2: Vec<u8> = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let e_kx1: Option<Error.Kind> = try { validate_image_bytes(.Some("image/ktx2"), bad_ktx2.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_kx1 is .Some(.InvalidValue)
+    let e_kx2: Option<Error.Kind> = try { validate_image_bytes(.None, bad_ktx2.view_of())?; .None } catch { e => .Some(e.kind) }
+    assert e_kx2 is .Some(.InvalidValue)
+
+    // Unrecognized magic when mime is .None is accepted cleanly
+    validate_image_bytes(.None, [1u8, 2u8, 3u8, 4u8])?
+}
+
+test "round3: scale-invariant TRS matrix check, undeclared typed extensions, meshopt key, weights on matrix node" {
+    let limits = Limits.default()
+
+    // Scale 1000.0 and extreme non-uniform scale [1e150, 1e-150, 1.0] pass
+    let big_scale = r#"{"asset":{"version":"2.0"},"nodes":[{"matrix":[1000,0,0,0,0,1000,0,0,0,0,1000,0,0,0,0,1]}]}"#
+    let _ = parse(std.bytes.of_str(big_scale).view_of(), limits)?
+    let extreme_scale = r#"{"asset":{"version":"2.0"},"nodes":[{"matrix":[1e150,0,0,0,0,1e-150,0,0,0,0,1,0,0,0,0,1]}]}"#
+    let _ = parse(std.bytes.of_str(extreme_scale).view_of(), limits)?
+
+    // 45-degree shear at tiny 1e-5 scale must be rejected
+    let tiny_shear = r#"{"asset":{"version":"2.0"},"nodes":[{"matrix":[1e-5,0,0,0,1e-5,1e-5,0,0,0,0,1e-5,0,0,0,0,1]}]}"#
+    let k_sh: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(tiny_shear).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k_sh is .Some(.InvalidValue)
+
+    // Undeclared typed extension mutation fails encode_document with UnsupportedExtension
+    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"nodes":[{}]}"#).view_of(), limits)?
+    doc.nodes[0].visible = false
+    let k_vis: Option<Error.Kind> = try { let _ = encode_document(doc)?; .None } catch { e => .Some(e.kind) }
+    assert k_vis is .Some(.UnsupportedExtension)
+
+    // EXT_meshopt_compression preserved when extensions_json is cleared
+    let mo_doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"extensionsUsed":["EXT_meshopt_compression"],"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteLength":16,"extensions":{"EXT_meshopt_compression":{"buffer":0,"byteLength":16,"byteStride":4,"count":4,"mode":"ATTRIBUTES"}}}]}"#).view_of(), limits)?
+    mo_doc.buffer_views[0].extensions_json = .None
+    let mo_enc = encode_document(mo_doc)?
+    let mo_str = std.text.from_utf8_slice(mo_enc.view_of()) catch {
+        std.Malformed { at } => fail Error.new(.InvalidUtf8, "encoded meshopt JSON is not valid UTF-8", at),
+    }
+    assert mo_str.contains("EXT_meshopt_compression") && !mo_str.contains("KHR_meshopt_compression")
+
+    // Weights animation may target a node with a matrix property
+    let w_mat = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":72}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]},{"type":"SCALAR","componentType":5126,"count":2,"min":[0],"max":[1]},{"type":"SCALAR","componentType":5126,"count":2}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]}],"nodes":[{"mesh":0,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],"animations":[{"samplers":[{"input":2,"output":3}],"channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]}]}"#
+    let _ = parse(std.bytes.of_str(w_mat).view_of(), limits)?
+
+    // KHR_texture_basisu MIME mismatch rejected
+    let bad_basisu = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_texture_basisu"],"images":[{"mimeType":"image/png","uri":"a.png"}],"textures":[{"extensions":{"KHR_texture_basisu":{"source":0}}}]}"#
+    let k_bs: Option<Error.Kind> = try { let _ = parse(std.bytes.of_str(bad_basisu).view_of(), limits)?; .None } catch { e => .Some(e.kind) }
+    assert k_bs is .Some(.InvalidValue)
 }

@@ -50,6 +50,39 @@ fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
     }
 }
 
+fn check_unique_keys_deep(c: std.json.Cursor, limits: Limits, depth: u64) fails { Error } {
+    if depth > 64 {
+        fail Error.new(.LimitExceeded, "JSON nesting exceeds maximum depth", c.offset())
+    }
+    let kind = c.kind() catch { b => fail wrap_json_bad(b) }
+    if kind == .Object {
+        let seen: Set<str> = Set.new<str>()
+        let cur = c
+        let count: u64 = 0
+        loop {
+            let next = cur.next_field() catch { b => fail wrap_json_bad(b) }
+            let .Some(fld) = next else { break }
+            check_limit(count, limits, "object has too many keys", fld.value.offset())?
+            let k = fld.key_str() catch { b => fail wrap_json_bad(b) }
+            if !seen.insert(move k) {
+                fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+            }
+            check_unique_keys_deep(fld.value, limits, depth + 1)?
+            count += 1
+        }
+    } else if kind == .Array {
+        let cur = c
+        let count: u64 = 0
+        loop {
+            let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
+            let .Some(elem) = next else { break }
+            check_limit(count, limits, "array exceeds max_items", elem.offset())?
+            check_unique_keys_deep(elem, limits, depth + 1)?
+            count += 1
+        }
+    }
+}
+
 fn opt_raw_json(c: std.json.Cursor, key: str) -> Option<str> fails { Error } {
     let opt = c.opt_field(key) catch { b => fail wrap_json_bad(b) }
     let .Some(fc) = opt else { return .None }
@@ -104,21 +137,38 @@ fn parse_str_vec(root: std.json.Cursor, key: str, limits: Limits) -> Vec<str> fa
         let s = elem.as_str() catch { b => fail wrap_json_bad(b) }
         out.push(s)
     }
+    if out.len() == 0 {
+        fail Error.new(.InvalidValue, "array must not be empty", arr.offset())
+    }
     out
 }
 
-// Parse "major.minor" glTF 2.x version string into (major, minor).
+fn require_non_empty(len: u64, msg: str, offset: u64) fails { Error } {
+    if len == 0 {
+        fail Error.new(.InvalidValue, msg.clone(), offset)
+    }
+}
+
+fn parse_canonical_uint(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return .None }
+    if b.len() > 1 && b[0] == '0' { return .None }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+    }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+// Parse strict ASCII "major.minor" glTF 2.x version string (no '+', '_', whitespace, or leading zeros).
 fn parse_gltf_version(v: str) -> Option<(u64, u64)> {
     let dot = v.find(".") catch { std.NotFound { .. } => return .None }
     if dot == 0 || dot + 1 >= v.len() { return .None }
-    let major = std.num.parse_u64(v[0..dot]) catch {
-        std.Malformed { .. } => return .None,
-        std.Overflow { .. } => return .None,
-    }
-    let minor = std.num.parse_u64(v[(dot + 1)..v.len()]) catch {
-        std.Malformed { .. } => return .None,
-        std.Overflow { .. } => return .None,
-    }
+    let .Some(major) = parse_canonical_uint(v[0..dot]) else { return .None }
+    let .Some(minor) = parse_canonical_uint(v[(dot + 1)..v.len()]) else { return .None }
     .Some((major, minor))
 }
 
@@ -167,13 +217,13 @@ fn parse_raw(json_bytes: [u8], limits: Limits) -> Document fails { Error } {
 
 pub fn parse(json_bytes: [u8], limits: Limits) -> Document fails { Error } {
     let doc = parse_raw(json_bytes, limits)?
-    validate(doc, .None)?
+    validate_with_limits(doc, .None, limits)?
     doc
 }
 
 pub fn from_glb(glb: Glb, limits: Limits) -> Document fails { Error } {
     let doc = parse_raw(glb.json.view_of(), limits)?
-    validate(doc, .Some(glb.bin.len()))?
+    validate_with_limits(doc, .Some(glb.bin.len()), limits)?
     doc
 }
 

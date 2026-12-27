@@ -115,34 +115,48 @@ fn read_sparse_index(bytes: [u8], at: u64, ct: ComponentType) -> u64 fails { Err
     }
 }
 
-fn checked_view_span(
-    doc: Document,
-    bin: [u8],
-    bv_idx: u64,
+fn checked_view_len(
+    view_len: u64,
     byte_offset: u64,
     count: u64,
-    elem_size: u64,
+    min_stride: u64,
+    tight_elem_size: u64,
     stride: u64,
+    bv_idx: u64,
     id: u64,
-) -> u64 fails { Error } {
-    let view = buffer_view_bytes(doc, bin, bv_idx)?
-    if stride < elem_size {
+) fails { Error } {
+    if stride < min_stride {
         fail Error.new(.InvalidValue, "bufferView.byteStride smaller than element size", bv_idx)
     }
     if count > 0 {
         let .Some(span) = checked_mul(count - 1, stride) else {
             fail Error.new(.BufferOverflow, "accessor span overflows u64", id)
         }
-        let .Some(payload) = checked_add(span, elem_size) else {
+        let .Some(payload) = checked_add(span, tight_elem_size) else {
             fail Error.new(.BufferOverflow, "accessor payload overflows u64", id)
         }
         let .Some(end) = checked_add(byte_offset, payload) else {
             fail Error.new(.BufferOverflow, "accessor end overflows u64", id)
         }
-        if end > view.len() {
+        if end > view_len {
             fail Error.new(.Truncated, "accessor bytes exceed bufferView length", id)
         }
     }
+}
+
+fn checked_view_span_ex(
+    doc: Document,
+    bin: [u8],
+    bv_idx: u64,
+    byte_offset: u64,
+    count: u64,
+    min_stride: u64,
+    tight_elem_size: u64,
+    stride: u64,
+    id: u64,
+) -> u64 fails { Error } {
+    let view = buffer_view_bytes(doc, bin, bv_idx)?
+    checked_view_len(view.len(), byte_offset, count, min_stride, tight_elem_size, stride, bv_idx, id)?
     let bv = doc.buffer_views[bv_idx]
     let .Some(abs_base) = checked_add(bv.byte_offset, byte_offset) else {
         fail Error.new(.BufferOverflow, "bufferView offset + accessor offset overflows u64", id)
@@ -150,34 +164,19 @@ fn checked_view_span(
     abs_base
 }
 
-fn checked_view_span_in(
+fn checked_view_span_in_ex(
     doc: Document,
     buffers: [Vec<u8>],
     bv_idx: u64,
     byte_offset: u64,
     count: u64,
-    elem_size: u64,
+    min_stride: u64,
+    tight_elem_size: u64,
     stride: u64,
     id: u64,
 ) -> (u64, u64) fails { Error } {
     let view = buffer_view_bytes_in(doc, buffers, bv_idx)?
-    if stride < elem_size {
-        fail Error.new(.InvalidValue, "bufferView.byteStride smaller than element size", bv_idx)
-    }
-    if count > 0 {
-        let .Some(span) = checked_mul(count - 1, stride) else {
-            fail Error.new(.BufferOverflow, "accessor span overflows u64", id)
-        }
-        let .Some(payload) = checked_add(span, elem_size) else {
-            fail Error.new(.BufferOverflow, "accessor payload overflows u64", id)
-        }
-        let .Some(end) = checked_add(byte_offset, payload) else {
-            fail Error.new(.BufferOverflow, "accessor end overflows u64", id)
-        }
-        if end > view.len() {
-            fail Error.new(.Truncated, "accessor bytes exceed bufferView length", id)
-        }
-    }
+    checked_view_len(view.len(), byte_offset, count, min_stride, tight_elem_size, stride, bv_idx, id)?
     let bv = doc.buffer_views[bv_idx]
     let .Some(abs_base) = checked_add(bv.byte_offset, byte_offset) else {
         fail Error.new(.BufferOverflow, "bufferView offset + accessor offset overflows u64", id)
@@ -190,6 +189,15 @@ fn check_sparse_view_no_stride(doc: Document, bv_idx: u64) fails { Error } {
     if doc.buffer_views[bv_idx].byte_stride is .Some(_) {
         fail Error.new(.InvalidValue, "sparse bufferView must not define byteStride", bv_idx)
     }
+}
+
+fn check_sparse_meta(doc: Document, sp: Sparse, acc_count: u64, id: u64) -> u64 fails { Error } {
+    if sp.count > acc_count {
+        fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", id)
+    }
+    check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
+    check_sparse_view_no_stride(doc, sp.values.buffer_view)?
+    sp.indices.component_type.byte_size()
 }
 
 fn check_float_meta(
@@ -214,6 +222,52 @@ fn check_float_meta(
     (acc.count, elem_size, comp_size, acc.component_type, acc.normalized)
 }
 
+fn check_joints_meta(doc: Document, accessor_index: u64, limits: Limits) -> (u64, u64, ComponentType) fails { Error } {
+    if accessor_index >= doc.accessors.len() {
+        fail Error.new(.OutOfBounds, "accessor index out of bounds", accessor_index)
+    }
+    let acc = doc.accessors[accessor_index]
+    if acc.accessor_type != .Vec4 {
+        fail Error.new(.TypeMismatch, "JOINTS_0 accessor must be VEC4", accessor_index)
+    }
+    if acc.count > limits.max_indices {
+        fail Error.new(.LimitExceeded, "joints count exceeds max_indices", accessor_index)
+    }
+    let elem_size: u64 = match acc.component_type {
+        .UnsignedByte => 4,
+        .UnsignedShort => 8,
+        _ => fail Error.new(.TypeMismatch, "JOINTS_0 must be u8 or u16", accessor_index),
+    }
+    (acc.count, elem_size, acc.component_type)
+}
+
+fn check_indices_meta(doc: Document, accessor_index: u64, limits: Limits) -> (u64, u64, ComponentType) fails { Error } {
+    if accessor_index >= doc.accessors.len() {
+        fail Error.new(.OutOfBounds, "accessor index out of bounds", accessor_index)
+    }
+    let acc = doc.accessors[accessor_index]
+    if acc.accessor_type != .Scalar {
+        fail Error.new(.TypeMismatch, "index accessor must be SCALAR", accessor_index)
+    }
+    if acc.count > limits.max_indices {
+        fail Error.new(.LimitExceeded, "index count exceeds max_indices", accessor_index)
+    }
+    let elem_size: u64 = match acc.component_type {
+        .UnsignedByte => 1,
+        .UnsignedShort => 2,
+        .UnsignedInt => 4,
+        _ => fail Error.new(.TypeMismatch, "index accessor must be u8, u16, or u32", accessor_index),
+    }
+    (acc.count, elem_size, acc.component_type)
+}
+
+fn check_index_bv_no_stride(doc: Document, bv_idx: u64) fails { Error } {
+    check_bv_index(doc, bv_idx)?
+    if doc.buffer_views[bv_idx].byte_stride is .Some(_) {
+        fail Error.new(.InvalidValue, "index bufferView must not define byteStride", bv_idx)
+    }
+}
+
 fn checked_sparse_indices_strict(
     ibuf: [u8],
     ibase: u64,
@@ -236,178 +290,90 @@ fn checked_sparse_indices_strict(
     targets
 }
 
-// --- Multi-buffer (*_in) Float / Normalized-Integer Accessor Readers ---
-
-pub fn accessor_scalar_f32_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<f32> fails { Error } {
-    let (count, elem_size, _, ct, norm) = check_float_meta(doc, accessor_index, .Scalar, limits)?
-    let acc = doc.accessors[accessor_index]
-    let out: Vec<f32> = Vec.filled<f32>(count, 0.0)
-    if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        let buf = buffers[bi].view_of()
-        for i in 0..count {
-            out[i] = read_component_f32(buf, base + i * stride, ct, norm)
-        }
-    }
-    if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            out[targets[i]] = read_component_f32(vbuf, vbase + i * elem_size, ct, norm)
-        }
-    }
-    out
+// Shared zero-copy slice decoders used by both single-buffer and multi-buffer (*_in) readers.
+fn fill_scalar_f32(buf: [u8], base: u64, stride: u64, count: u64, ct: ComponentType, norm: bool, mut out: Vec<f32>) {
+    for i in 0..count { out[i] = read_component_f32(buf, base + i * stride, ct, norm) }
 }
 
-pub fn accessor_vec2_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 2]> fails { Error } {
-    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Vec2, limits)?
-    let acc = doc.accessors[accessor_index]
-    let out: Vec<[f32; 2]> = Vec.filled<[f32; 2]>(count, [0.0, 0.0])
-    if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        let buf = buffers[bi].view_of()
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [read_component_f32(buf, at, ct, norm), read_component_f32(buf, at + cs, ct, norm)]
-        }
-    }
-    if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [read_component_f32(vbuf, at, ct, norm), read_component_f32(vbuf, at + cs, ct, norm)]
-        }
-    }
-    out
+fn apply_scalar_sparse(vbuf: [u8], vbase: u64, elem_size: u64, targets: [u64], ct: ComponentType, norm: bool, mut out: Vec<f32>) {
+    for i in 0..targets.len() { out[targets[i]] = read_component_f32(vbuf, vbase + i * elem_size, ct, norm) }
 }
 
-pub fn accessor_vec3_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 3]> fails { Error } {
-    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Vec3, limits)?
-    let acc = doc.accessors[accessor_index]
-    let out: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(count, [0.0, 0.0, 0.0])
-    if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        let buf = buffers[bi].view_of()
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [read_component_f32(buf, at, ct, norm), read_component_f32(buf, at + cs, ct, norm), read_component_f32(buf, at + cs * 2, ct, norm)]
-        }
+fn fill_vec2_f32(buf: [u8], base: u64, stride: u64, count: u64, cs: u64, ct: ComponentType, norm: bool, mut out: Vec<[f32; 2]>) {
+    for i in 0..count {
+        let at = base + i * stride
+        out[i] = [read_component_f32(buf, at, ct, norm), read_component_f32(buf, at + cs, ct, norm)]
     }
-    if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [read_component_f32(vbuf, at, ct, norm), read_component_f32(vbuf, at + cs, ct, norm), read_component_f32(vbuf, at + cs * 2, ct, norm)]
-        }
-    }
-    out
 }
 
-pub fn accessor_vec4_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 4]> fails { Error } {
-    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Vec4, limits)?
-    let acc = doc.accessors[accessor_index]
-    let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0, 0.0, 0.0, 0.0])
-    if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        let buf = buffers[bi].view_of()
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [
-                read_component_f32(buf, at, ct, norm),
-                read_component_f32(buf, at + cs, ct, norm),
-                read_component_f32(buf, at + cs * 2, ct, norm),
-                read_component_f32(buf, at + cs * 3, ct, norm),
-            ]
-        }
+fn apply_vec2_sparse(vbuf: [u8], vbase: u64, elem_size: u64, targets: [u64], cs: u64, ct: ComponentType, norm: bool, mut out: Vec<[f32; 2]>) {
+    for i in 0..targets.len() {
+        let at = vbase + i * elem_size
+        out[targets[i]] = [read_component_f32(vbuf, at, ct, norm), read_component_f32(vbuf, at + cs, ct, norm)]
     }
-    if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [
-                read_component_f32(vbuf, at, ct, norm),
-                read_component_f32(vbuf, at + cs, ct, norm),
-                read_component_f32(vbuf, at + cs * 2, ct, norm),
-                read_component_f32(vbuf, at + cs * 3, ct, norm),
-            ]
-        }
-    }
-    out
 }
 
-pub fn accessor_mat4_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 16]> fails { Error } {
-    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Mat4, limits)?
-    let acc = doc.accessors[accessor_index]
-    let out: Vec<[f32; 16]> = Vec.filled<[f32; 16]>(count, [0.0; 16])
-    if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        let buf = buffers[bi].view_of()
-        for i in 0..count {
-            let at = base + i * stride
-            let m: [f32; 16] = [0.0; 16]
-            for k in 0..16u64 { m[k] = read_component_f32(buf, at + k * cs, ct, norm) }
-            out[i] = m
+fn fill_vec3_f32(buf: [u8], base: u64, stride: u64, count: u64, cs: u64, ct: ComponentType, norm: bool, mut out: Vec<[f32; 3]>) {
+    for i in 0..count {
+        let at = base + i * stride
+        out[i] = [read_component_f32(buf, at, ct, norm), read_component_f32(buf, at + cs, ct, norm), read_component_f32(buf, at + cs * 2, ct, norm)]
+    }
+}
+
+fn apply_vec3_sparse(vbuf: [u8], vbase: u64, elem_size: u64, targets: [u64], cs: u64, ct: ComponentType, norm: bool, mut out: Vec<[f32; 3]>) {
+    for i in 0..targets.len() {
+        let at = vbase + i * elem_size
+        out[targets[i]] = [read_component_f32(vbuf, at, ct, norm), read_component_f32(vbuf, at + cs, ct, norm), read_component_f32(vbuf, at + cs * 2, ct, norm)]
+    }
+}
+
+fn fill_vec4_f32(buf: [u8], base: u64, stride: u64, count: u64, cs: u64, ct: ComponentType, norm: bool, mut out: Vec<[f32; 4]>) {
+    for i in 0..count {
+        let at = base + i * stride
+        out[i] = [
+            read_component_f32(buf, at, ct, norm),
+            read_component_f32(buf, at + cs, ct, norm),
+            read_component_f32(buf, at + cs * 2, ct, norm),
+            read_component_f32(buf, at + cs * 3, ct, norm),
+        ]
+    }
+}
+
+fn apply_vec4_sparse(vbuf: [u8], vbase: u64, elem_size: u64, targets: [u64], cs: u64, ct: ComponentType, norm: bool, mut out: Vec<[f32; 4]>) {
+    for i in 0..targets.len() {
+        let at = vbase + i * elem_size
+        out[targets[i]] = [
+            read_component_f32(vbuf, at, ct, norm),
+            read_component_f32(vbuf, at + cs, ct, norm),
+            read_component_f32(vbuf, at + cs * 2, ct, norm),
+            read_component_f32(vbuf, at + cs * 3, ct, norm),
+        ]
+    }
+}
+
+fn read_mat4_at(buf: [u8], at: u64, cs: u64, ct: ComponentType, norm: bool) -> [f32; 16] {
+    let m: [f32; 16] = [0.0; 16]
+    for k in 0..16u64 { m[k] = read_component_f32(buf, at + k * cs, ct, norm) }
+    m
+}
+
+fn read_mat2_at(buf: [u8], at: u64, col_stride: u64, cs: u64, ct: ComponentType, norm: bool) -> [f32; 4] {
+    [
+        read_component_f32(buf, at, ct, norm),
+        read_component_f32(buf, at + cs, ct, norm),
+        read_component_f32(buf, at + col_stride, ct, norm),
+        read_component_f32(buf, at + col_stride + cs, ct, norm),
+    ]
+}
+
+fn read_mat3_at(buf: [u8], at: u64, col_stride: u64, cs: u64, ct: ComponentType, norm: bool) -> [f32; 9] {
+    let m: [f32; 9] = [0.0; 9]
+    for col in 0..3u64 {
+        for row in 0..3u64 {
+            m[col * 3 + row] = read_component_f32(buf, at + col * col_stride + row * cs, ct, norm)
         }
     }
-    if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            let m: [f32; 16] = [0.0; 16]
-            for k in 0..16u64 { m[k] = read_component_f32(vbuf, at + k * cs, ct, norm) }
-            out[targets[i]] = m
-        }
-    }
-    out
+    m
 }
 
 fn read_joint4(buf: [u8], at: u64, ct: ComponentType) -> [u16; 4] fails { Error } {
@@ -418,87 +384,149 @@ fn read_joint4(buf: [u8], at: u64, ct: ComponentType) -> [u16; 4] fails { Error 
     }
 }
 
-pub fn accessor_joints_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[u16; 4]> fails { Error } {
-    if accessor_index >= doc.accessors.len() {
-        fail Error.new(.OutOfBounds, "accessor index out of bounds", accessor_index)
-    }
+// --- Multi-buffer (*_in) Float / Normalized-Integer Accessor Readers ---
+
+pub fn accessor_scalar_f32_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<f32> fails { Error } {
+    let (count, elem_size, _, ct, norm) = check_float_meta(doc, accessor_index, .Scalar, limits)?
     let acc = doc.accessors[accessor_index]
-    if acc.accessor_type != .Vec4 {
-        fail Error.new(.TypeMismatch, "JOINTS_0 accessor must be VEC4", accessor_index)
-    }
-    if acc.count > limits.max_indices {
-        fail Error.new(.LimitExceeded, "joints count exceeds max_indices", accessor_index)
-    }
-    let elem_size: u64 = match acc.component_type {
-        .UnsignedByte => 4,
-        .UnsignedShort => 8,
-        _ => fail Error.new(.TypeMismatch, "JOINTS_0 must be u8 or u16", accessor_index),
-    }
-    let out: Vec<[u16; 4]> = Vec.filled<[u16; 4]>(acc.count, [0; 4])
+    let out: Vec<f32> = Vec.filled<f32>(count, 0.0)
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, acc.count, elem_size, stride, accessor_index)?
-        let buf = buffers[bi].view_of()
-        for i in 0..acc.count { out[i] = read_joint4(buf, base + i * stride, acc.component_type)? }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_scalar_f32(buffers[bi].view_of(), base, stride, count, ct, norm, mut out)
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > acc.count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, acc.count)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        apply_scalar_sparse(buffers[vbi].view_of(), vbase, elem_size, targets.view_of(), ct, norm, mut out)
+    }
+    out
+}
+
+pub fn accessor_vec2_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 2]> fails { Error } {
+    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Vec2, limits)?
+    let acc = doc.accessors[accessor_index]
+    let out: Vec<[f32; 2]> = Vec.filled<[f32; 2]>(count, [0.0, 0.0])
+    if acc.buffer_view is .Some(bv_idx) {
+        check_bv_index(doc, bv_idx)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_vec2_f32(buffers[bi].view_of(), base, stride, count, cs, ct, norm, mut out)
+    }
+    if acc.sparse is .Some(sp) {
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        apply_vec2_sparse(buffers[vbi].view_of(), vbase, elem_size, targets.view_of(), cs, ct, norm, mut out)
+    }
+    out
+}
+
+pub fn accessor_vec3_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 3]> fails { Error } {
+    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Vec3, limits)?
+    let acc = doc.accessors[accessor_index]
+    let out: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(count, [0.0, 0.0, 0.0])
+    if acc.buffer_view is .Some(bv_idx) {
+        check_bv_index(doc, bv_idx)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_vec3_f32(buffers[bi].view_of(), base, stride, count, cs, ct, norm, mut out)
+    }
+    if acc.sparse is .Some(sp) {
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        apply_vec3_sparse(buffers[vbi].view_of(), vbase, elem_size, targets.view_of(), cs, ct, norm, mut out)
+    }
+    out
+}
+
+pub fn accessor_vec4_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 4]> fails { Error } {
+    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Vec4, limits)?
+    let acc = doc.accessors[accessor_index]
+    let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0, 0.0, 0.0, 0.0])
+    if acc.buffer_view is .Some(bv_idx) {
+        check_bv_index(doc, bv_idx)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_vec4_f32(buffers[bi].view_of(), base, stride, count, cs, ct, norm, mut out)
+    }
+    if acc.sparse is .Some(sp) {
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        apply_vec4_sparse(buffers[vbi].view_of(), vbase, elem_size, targets.view_of(), cs, ct, norm, mut out)
+    }
+    out
+}
+
+pub fn accessor_mat4_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 16]> fails { Error } {
+    let (count, elem_size, cs, ct, norm) = check_float_meta(doc, accessor_index, .Mat4, limits)?
+    let acc = doc.accessors[accessor_index]
+    let out: Vec<[f32; 16]> = Vec.filled<[f32; 16]>(count, [0.0; 16])
+    if acc.buffer_view is .Some(bv_idx) {
+        check_bv_index(doc, bv_idx)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        let buf = buffers[bi].view_of()
+        for i in 0..count { out[i] = read_mat4_at(buf, base + i * stride, cs, ct, norm) }
+    }
+    if acc.sparse is .Some(sp) {
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
         let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count { out[targets[i]] = read_joint4(vbuf, vbase + i * elem_size, acc.component_type)? }
+        for i in 0..sp.count { out[targets[i]] = read_mat4_at(vbuf, vbase + i * elem_size, cs, ct, norm) }
+    }
+    out
+}
+
+pub fn accessor_joints_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[u16; 4]> fails { Error } {
+    let (count, elem_size, ct) = check_joints_meta(doc, accessor_index, limits)?
+    let acc = doc.accessors[accessor_index]
+    let out: Vec<[u16; 4]> = Vec.filled<[u16; 4]>(count, [0; 4])
+    if acc.buffer_view is .Some(bv_idx) {
+        check_bv_index(doc, bv_idx)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        let buf = buffers[bi].view_of()
+        for i in 0..count { out[i] = read_joint4(buf, base + i * stride, ct)? }
+    }
+    if acc.sparse is .Some(sp) {
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        let vbuf = buffers[vbi].view_of()
+        for i in 0..sp.count { out[targets[i]] = read_joint4(vbuf, vbase + i * elem_size, ct)? }
     }
     out
 }
 
 pub fn accessor_indices_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<u32> fails { Error } {
-    if accessor_index >= doc.accessors.len() {
-        fail Error.new(.OutOfBounds, "accessor index out of bounds", accessor_index)
-    }
+    let (count, elem_size, ct) = check_indices_meta(doc, accessor_index, limits)?
     let acc = doc.accessors[accessor_index]
-    if acc.accessor_type != .Scalar {
-        fail Error.new(.TypeMismatch, "index accessor must be SCALAR", accessor_index)
-    }
-    if acc.count > limits.max_indices {
-        fail Error.new(.LimitExceeded, "index count exceeds max_indices", accessor_index)
-    }
-    let elem_size: u64 = match acc.component_type {
-        .UnsignedByte => 1,
-        .UnsignedShort => 2,
-        .UnsignedInt => 4,
-        _ => fail Error.new(.TypeMismatch, "index accessor must be u8, u16, or u32", accessor_index),
-    }
-    let out: Vec<u32> = Vec.filled<u32>(acc.count, 0)
+    let out: Vec<u32> = Vec.filled<u32>(count, 0)
     if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        if bv.byte_stride is .Some(_) {
-            fail Error.new(.InvalidValue, "index bufferView must not define byteStride", bv_idx)
-        }
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, acc.count, elem_size, elem_size, accessor_index)?
+        check_index_bv_no_stride(doc, bv_idx)?
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, elem_size, elem_size, accessor_index)?
         let buf = buffers[bi].view_of()
-        for i in 0..acc.count {
-            out[i] = read_sparse_index(buf, base + i * elem_size, acc.component_type)?.to_u32()
-        }
+        for i in 0..count { out[i] = read_sparse_index(buf, base + i * elem_size, ct)?.to_u32() }
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > acc.count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, acc.count)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
         let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            out[targets[i]] = read_sparse_index(vbuf, vbase + i * elem_size, acc.component_type)?.to_u32()
-        }
+        for i in 0..sp.count { out[targets[i]] = read_sparse_index(vbuf, vbase + i * elem_size, ct)?.to_u32() }
     }
     out
 }
@@ -511,20 +539,16 @@ pub fn accessor_scalar_f32(doc: Document, bin: [u8], accessor_index: u64, limits
     let out: Vec<f32> = Vec.filled<f32>(count, 0.0)
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        for i in 0..count { out[i] = read_component_f32(bin, base + i * stride, ct, norm) }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_scalar_f32(bin, base, stride, count, ct, norm, mut out)
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        for i in 0..sp.count { out[targets[i]] = read_component_f32(bin, vbase + i * elem_size, ct, norm) }
+        apply_scalar_sparse(bin, vbase, elem_size, targets.view_of(), ct, norm, mut out)
     }
     out
 }
@@ -535,26 +559,16 @@ pub fn accessor_vec2(doc: Document, bin: [u8], accessor_index: u64, limits: Limi
     let out: Vec<[f32; 2]> = Vec.filled<[f32; 2]>(count, [0.0, 0.0])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [read_component_f32(bin, at, ct, norm), read_component_f32(bin, at + cs, ct, norm)]
-        }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_vec2_f32(bin, base, stride, count, cs, ct, norm, mut out)
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [read_component_f32(bin, at, ct, norm), read_component_f32(bin, at + cs, ct, norm)]
-        }
+        apply_vec2_sparse(bin, vbase, elem_size, targets.view_of(), cs, ct, norm, mut out)
     }
     out
 }
@@ -565,26 +579,16 @@ pub fn accessor_vec3(doc: Document, bin: [u8], accessor_index: u64, limits: Limi
     let out: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(count, [0.0, 0.0, 0.0])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [read_component_f32(bin, at, ct, norm), read_component_f32(bin, at + cs, ct, norm), read_component_f32(bin, at + cs * 2, ct, norm)]
-        }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_vec3_f32(bin, base, stride, count, cs, ct, norm, mut out)
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [read_component_f32(bin, at, ct, norm), read_component_f32(bin, at + cs, ct, norm), read_component_f32(bin, at + cs * 2, ct, norm)]
-        }
+        apply_vec3_sparse(bin, vbase, elem_size, targets.view_of(), cs, ct, norm, mut out)
     }
     out
 }
@@ -595,36 +599,16 @@ pub fn accessor_vec4(doc: Document, bin: [u8], accessor_index: u64, limits: Limi
     let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0, 0.0, 0.0, 0.0])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [
-                read_component_f32(bin, at, ct, norm),
-                read_component_f32(bin, at + cs, ct, norm),
-                read_component_f32(bin, at + cs * 2, ct, norm),
-                read_component_f32(bin, at + cs * 3, ct, norm),
-            ]
-        }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        fill_vec4_f32(bin, base, stride, count, cs, ct, norm, mut out)
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [
-                read_component_f32(bin, at, ct, norm),
-                read_component_f32(bin, at + cs, ct, norm),
-                read_component_f32(bin, at + cs * 2, ct, norm),
-                read_component_f32(bin, at + cs * 3, ct, norm),
-            ]
-        }
+        apply_vec4_sparse(bin, vbase, elem_size, targets.view_of(), cs, ct, norm, mut out)
     }
     out
 }
@@ -635,111 +619,55 @@ pub fn accessor_mat4(doc: Document, bin: [u8], accessor_index: u64, limits: Limi
     let out: Vec<[f32; 16]> = Vec.filled<[f32; 16]>(count, [0.0; 16])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
-        for i in 0..count {
-            let at = base + i * stride
-            let m: [f32; 16] = [0.0; 16]
-            for k in 0..16u64 { m[k] = read_component_f32(bin, at + k * cs, ct, norm) }
-            out[i] = m
-        }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        for i in 0..count { out[i] = read_mat4_at(bin, base + i * stride, cs, ct, norm) }
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            let m: [f32; 16] = [0.0; 16]
-            for k in 0..16u64 { m[k] = read_component_f32(bin, at + k * cs, ct, norm) }
-            out[targets[i]] = m
-        }
+        for i in 0..sp.count { out[targets[i]] = read_mat4_at(bin, vbase + i * elem_size, cs, ct, norm) }
     }
     out
 }
 
 pub fn accessor_joints(doc: Document, bin: [u8], accessor_index: u64, limits: Limits) -> Vec<[u16; 4]> fails { Error } {
-    if accessor_index >= doc.accessors.len() {
-        fail Error.new(.OutOfBounds, "accessor index out of bounds", accessor_index)
-    }
+    let (count, elem_size, ct) = check_joints_meta(doc, accessor_index, limits)?
     let acc = doc.accessors[accessor_index]
-    if acc.accessor_type != .Vec4 {
-        fail Error.new(.TypeMismatch, "JOINTS_0 accessor must be VEC4", accessor_index)
-    }
-    if acc.count > limits.max_indices {
-        fail Error.new(.LimitExceeded, "joints count exceeds max_indices", accessor_index)
-    }
-    let elem_size: u64 = match acc.component_type {
-        .UnsignedByte => 4,
-        .UnsignedShort => 8,
-        _ => fail Error.new(.TypeMismatch, "JOINTS_0 must be u8 or u16", accessor_index),
-    }
-    let out: Vec<[u16; 4]> = Vec.filled<[u16; 4]>(acc.count, [0; 4])
+    let out: Vec<[u16; 4]> = Vec.filled<[u16; 4]>(count, [0; 4])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, acc.count, elem_size, stride, accessor_index)?
-        for i in 0..acc.count { out[i] = read_joint4(bin, base + i * stride, acc.component_type)? }
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, stride, accessor_index)?
+        for i in 0..count { out[i] = read_joint4(bin, base + i * stride, ct)? }
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > acc.count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, acc.count)?
-        for i in 0..sp.count { out[targets[i]] = read_joint4(bin, vbase + i * elem_size, acc.component_type)? }
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        for i in 0..sp.count { out[targets[i]] = read_joint4(bin, vbase + i * elem_size, ct)? }
     }
     out
 }
 
 pub fn accessor_indices(doc: Document, bin: [u8], accessor_index: u64, limits: Limits) -> Vec<u32> fails { Error } {
-    if accessor_index >= doc.accessors.len() {
-        fail Error.new(.OutOfBounds, "accessor index out of bounds", accessor_index)
-    }
+    let (count, elem_size, ct) = check_indices_meta(doc, accessor_index, limits)?
     let acc = doc.accessors[accessor_index]
-    if acc.accessor_type != .Scalar {
-        fail Error.new(.TypeMismatch, "index accessor must be SCALAR", accessor_index)
-    }
-    if acc.count > limits.max_indices {
-        fail Error.new(.LimitExceeded, "index count exceeds max_indices", accessor_index)
-    }
-    let elem_size: u64 = match acc.component_type {
-        .UnsignedByte => 1,
-        .UnsignedShort => 2,
-        .UnsignedInt => 4,
-        _ => fail Error.new(.TypeMismatch, "index accessor must be u8, u16, or u32", accessor_index),
-    }
-    let out: Vec<u32> = Vec.filled<u32>(acc.count, 0)
+    let out: Vec<u32> = Vec.filled<u32>(count, 0)
     if acc.buffer_view is .Some(bv_idx) {
-        check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        if bv.byte_stride is .Some(_) {
-            fail Error.new(.InvalidValue, "index bufferView must not define byteStride", bv_idx)
-        }
-        let base = checked_view_span(doc, bin, bv_idx, acc.byte_offset, acc.count, elem_size, elem_size, accessor_index)?
-        for i in 0..acc.count {
-            out[i] = read_sparse_index(bin, base + i * elem_size, acc.component_type)?.to_u32()
-        }
+        check_index_bv_no_stride(doc, bv_idx)?
+        let base = checked_view_span_ex(doc, bin, bv_idx, acc.byte_offset, count, elem_size, elem_size, elem_size, accessor_index)?
+        for i in 0..count { out[i] = read_sparse_index(bin, base + i * elem_size, ct)?.to_u32() }
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > acc.count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let ibase = checked_view_span(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let vbase = checked_view_span(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
-        let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, acc.count)?
-        for i in 0..sp.count {
-            out[targets[i]] = read_sparse_index(bin, vbase + i * elem_size, acc.component_type)?.to_u32()
-        }
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let ibase = checked_view_span_ex(doc, bin, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let vbase = checked_view_span_ex(doc, bin, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, elem_size, accessor_index)?
+        let targets = checked_sparse_indices_strict(bin, ibase, idx_size, sp.indices.component_type, sp.count, count)?
+        for i in 0..sp.count { out[targets[i]] = read_sparse_index(bin, vbase + i * elem_size, ct)?.to_u32() }
     }
     out
 }
@@ -760,7 +688,7 @@ fn check_no_primitive_restart(indices: [u32], ct: ComponentType) fails { Error }
     }
 }
 
-// Exact element byte size per glTF 2.0 §3.6.2.4 (4-byte column padding for MAT2/MAT3).
+// Padded element stride per glTF 2.0 §3.6.2.4 (4-byte column alignment for MAT2/MAT3).
 pub fn accessor_elem_size(t: AccessorType, ct: ComponentType) -> Option<u64> {
     let cs = ct.byte_size()
     match t {
@@ -776,46 +704,44 @@ pub fn accessor_elem_size(t: AccessorType, ct: ComponentType) -> Option<u64> {
     }
 }
 
+// Tight last-element byte span per glTF 2.0 §3.6.2.4 (trailing padding after final column is omitted).
+// MAT2 u8/i8 -> 6, MAT3 u8/i8 -> 11, MAT3 u16/i16 -> 22; all other combinations match accessor_elem_size.
+pub fn accessor_tight_elem_size(t: AccessorType, ct: ComponentType) -> Option<u64> {
+    let cs = ct.byte_size()
+    match t {
+        .Mat2 => {
+            let col_stride: u64 = if cs == 1 { 4 } else { cs * 2 }
+            checked_add(col_stride, cs * 2)
+        },
+        .Mat3 => {
+            let col_stride: u64 = if cs == 1 { 4 } else if cs == 2 { 8 } else { cs * 3 }
+            checked_add(col_stride * 2, cs * 3)
+        },
+        _ => checked_mul(cs, t.component_count()),
+    }
+}
+
 pub fn accessor_mat2_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, limits: Limits) -> Vec<[f32; 4]> fails { Error } {
     let (count, _, cs, ct, norm) = check_float_meta(doc, accessor_index, .Mat2, limits)?
     let col_stride: u64 = if cs == 1 { 4 } else { cs * 2 }
     let elem_size = col_stride * 2
+    let tight_size = col_stride + cs * 2
     let acc = doc.accessors[accessor_index]
     let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0; 4])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, tight_size, stride, accessor_index)?
         let buf = buffers[bi].view_of()
-        for i in 0..count {
-            let at = base + i * stride
-            out[i] = [
-                read_component_f32(buf, at, ct, norm),
-                read_component_f32(buf, at + cs, ct, norm),
-                read_component_f32(buf, at + col_stride, ct, norm),
-                read_component_f32(buf, at + col_stride + cs, ct, norm),
-            ]
-        }
+        for i in 0..count { out[i] = read_mat2_at(buf, base + i * stride, col_stride, cs, ct, norm) }
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, tight_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
         let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            out[targets[i]] = [
-                read_component_f32(vbuf, at, ct, norm),
-                read_component_f32(vbuf, at + cs, ct, norm),
-                read_component_f32(vbuf, at + col_stride, ct, norm),
-                read_component_f32(vbuf, at + col_stride + cs, ct, norm),
-            ]
-        }
+        for i in 0..sp.count { out[targets[i]] = read_mat2_at(vbuf, vbase + i * elem_size, col_stride, cs, ct, norm) }
     }
     out
 }
@@ -824,46 +750,40 @@ pub fn accessor_mat3_in(doc: Document, buffers: [Vec<u8>], accessor_index: u64, 
     let (count, _, cs, ct, norm) = check_float_meta(doc, accessor_index, .Mat3, limits)?
     let col_stride: u64 = if cs == 1 { 4 } else if cs == 2 { 8 } else { cs * 3 }
     let elem_size = col_stride * 3
+    let tight_size = col_stride * 2 + cs * 3
     let acc = doc.accessors[accessor_index]
     let out: Vec<[f32; 9]> = Vec.filled<[f32; 9]>(count, [0.0; 9])
     if acc.buffer_view is .Some(bv_idx) {
         check_bv_index(doc, bv_idx)?
-        let bv = doc.buffer_views[bv_idx]
-        let stride = bv.byte_stride ?? elem_size
-        let (bi, base) = checked_view_span_in(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, stride, accessor_index)?
+        let stride = doc.buffer_views[bv_idx].byte_stride ?? elem_size
+        let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, count, elem_size, tight_size, stride, accessor_index)?
         let buf = buffers[bi].view_of()
-        for i in 0..count {
-            let at = base + i * stride
-            let m: [f32; 9] = [0.0; 9]
-            for col in 0..3u64 {
-                for row in 0..3u64 {
-                    m[col * 3 + row] = read_component_f32(buf, at + col * col_stride + row * cs, ct, norm)
-                }
-            }
-            out[i] = m
-        }
+        for i in 0..count { out[i] = read_mat3_at(buf, base + i * stride, col_stride, cs, ct, norm) }
     }
     if acc.sparse is .Some(sp) {
-        if sp.count > count { fail Error.new(.InvalidValue, "sparse.count exceeds accessor.count", accessor_index) }
-        check_sparse_view_no_stride(doc, sp.indices.buffer_view)?
-        check_sparse_view_no_stride(doc, sp.values.buffer_view)?
-        let idx_size = sp.indices.component_type.byte_size()
-        let (ibi, ibase) = checked_view_span_in(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, accessor_index)?
-        let (vbi, vbase) = checked_view_span_in(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, elem_size, accessor_index)?
+        let idx_size = check_sparse_meta(doc, sp, count, accessor_index)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, accessor_index)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, tight_size, elem_size, accessor_index)?
         let targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, count)?
         let vbuf = buffers[vbi].view_of()
-        for i in 0..sp.count {
-            let at = vbase + i * elem_size
-            let m: [f32; 9] = [0.0; 9]
-            for col in 0..3u64 {
-                for row in 0..3u64 {
-                    m[col * 3 + row] = read_component_f32(vbuf, at + col * col_stride + row * cs, ct, norm)
-                }
-            }
-            out[targets[i]] = m
-        }
+        for i in 0..sp.count { out[targets[i]] = read_mat3_at(vbuf, vbase + i * elem_size, col_stride, cs, ct, norm) }
     }
     out
+}
+
+fn check_prim_indices_values(doc: Document, p: Primitive, indices: [u32], ct: ComponentType) fails { Error } {
+    check_no_primitive_restart(indices, ct)?
+    if primitive_attribute(p, "POSITION") is .Some(pos_acc) {
+        if pos_acc >= doc.accessors.len() {
+            fail Error.new(.OutOfBounds, "POSITION accessor index out of bounds", pos_acc)
+        }
+        let vert_count = doc.accessors[pos_acc].count
+        for k in 0..indices.len() {
+            if indices[k].to_u64() >= vert_count {
+                fail Error.new(.OutOfBounds, "primitive index exceeds POSITION vertex count", indices[k].to_u64())
+            }
+        }
+    }
 }
 
 // Verify every triangle/primitive index fits inside the primitive's POSITION vertex count
@@ -881,18 +801,7 @@ pub fn validate_mesh_indices(doc: Document, buffers: [Vec<u8>], mesh_index: u64,
             }
             let ct = doc.accessors[idx_acc].component_type
             let indices = accessor_indices_in(doc, buffers, idx_acc, limits)?
-            check_no_primitive_restart(indices.view_of(), ct)?
-            if primitive_attribute(p, "POSITION") is .Some(pos_acc) {
-                if pos_acc >= doc.accessors.len() {
-                    fail Error.new(.OutOfBounds, "POSITION accessor index out of bounds", pos_acc)
-                }
-                let vert_count = doc.accessors[pos_acc].count
-                for k in 0..indices.len() {
-                    if indices[k].to_u64() >= vert_count {
-                        fail Error.new(.OutOfBounds, "primitive index exceeds POSITION vertex count", indices[k].to_u64())
-                    }
-                }
-            }
+            check_prim_indices_values(doc, p, indices.view_of(), ct)?
         }
     }
 }
@@ -911,18 +820,7 @@ pub fn validate_mesh_indices_bin(doc: Document, bin: [u8], mesh_index: u64, limi
             }
             let ct = doc.accessors[idx_acc].component_type
             let indices = accessor_indices(doc, bin, idx_acc, limits)?
-            check_no_primitive_restart(indices.view_of(), ct)?
-            if primitive_attribute(p, "POSITION") is .Some(pos_acc) {
-                if pos_acc >= doc.accessors.len() {
-                    fail Error.new(.OutOfBounds, "POSITION accessor index out of bounds", pos_acc)
-                }
-                let vert_count = doc.accessors[pos_acc].count
-                for k in 0..indices.len() {
-                    if indices[k].to_u64() >= vert_count {
-                        fail Error.new(.OutOfBounds, "primitive index exceeds POSITION vertex count", indices[k].to_u64())
-                    }
-                }
-            }
+            check_prim_indices_values(doc, p, indices.view_of(), ct)?
         }
     }
 }

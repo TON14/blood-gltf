@@ -166,6 +166,7 @@ pub enum AnimationPath {
     Rotation
     Scale
     Weights
+    Pointer
 }
 
 pub struct Asset {
@@ -362,11 +363,15 @@ pub struct AnimationSampler {
     pub interpolation: AnimationInterpolation
 }
 
-@derive(Copy, Eq)
 pub struct AnimationChannel {
     pub sampler: u64
     pub target_node: Option<u64>
     pub target_path: AnimationPath
+    pub target_pointer: Option<str>
+    pub target_extensions_json: Option<str>
+    pub target_extras_json: Option<str>
+    pub extensions_json: Option<str>
+    pub extras_json: Option<str>
 }
 
 pub struct Animation {

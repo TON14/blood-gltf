@@ -29,9 +29,9 @@ test "adversarial: rejects bad animation input/output types and counts" {
     // input must be SCALAR FLOAT (not VEC3)
     expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"VEC3"},{"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .TypeMismatch)?
     // CUBICSPLINE requires output.count == input.count * 3
-    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"SCALAR"},{"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"samplers":[{"input":0,"output":1,"interpolation":"CUBICSPLINE"}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .InvalidValue)?
+    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"samplers":[{"input":0,"output":1,"interpolation":"CUBICSPLINE"}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .InvalidValue)?
     // translation output must be VEC3 FLOAT (not VEC4)
-    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"SCALAR"},{"componentType":5126,"count":2,"type":"VEC4"}],"animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .TypeMismatch)?
+    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"componentType":5126,"count":2,"type":"VEC4"}],"animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .TypeMismatch)?
 }
 
 test "adversarial: rejects unaligned accessor byteOffset and mismatched min/max len" {
@@ -64,7 +64,7 @@ test "adversarial: rejects bad sampler filters, camera params, and image conflic
 }
 
 test "adversarial: rejects unknown extensionsRequired via check_required_extensions" {
-    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"]}"#).view_of(), Limits.default())?
+    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_draco_mesh_compression"],"extensionsRequired":["KHR_draco_mesh_compression"]}"#).view_of(), Limits.default())?
     let k: Error.Kind = try {
         check_required_extensions(doc, ["KHR_lights_punctual"])?
         .InvalidValue

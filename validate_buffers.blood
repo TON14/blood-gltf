@@ -1,0 +1,666 @@
+namespace gltf
+
+// Buffer-level accessor content validator and image container byte validator.
+// Enforces glTF 2.0 core content invariants matching Khronos glTF-Validator tolerances
+// (unitLengthThresholdVec3 = 0.00674, unitLengthThresholdVec4 = 0.00769).
+// Skips Draco primitives, meshopt bufferViews, and accessors referencing omitted fallback buffers.
+
+fn read_component_raw_f64(bytes: [u8], at: u64, ct: ComponentType) -> f64 {
+    match ct {
+        .Float => read_f32_le(bytes, at).to_f64(),
+        .UnsignedByte => bytes[at].to_f64(),
+        .Byte => read_i8(bytes, at).to_f64(),
+        .UnsignedShort => read_u16_le(bytes, at).to_f64(),
+        .Short => read_i16_le(bytes, at).to_f64(),
+        .UnsignedInt => read_u32_le(bytes, at).to_f64(),
+    }
+}
+
+fn mat_col_stride(t: AccessorType, cs: u64) -> u64 {
+    match t {
+        .Mat2 => if cs == 1 { 4 } else { cs * 2 },
+        .Mat3 => if cs == 1 { 4 } else if cs == 2 { 8 } else { cs * 3 },
+        _ => cs,
+    }
+}
+
+fn component_byte_offset(t: AccessorType, cs: u64, col_stride: u64, comp_idx: u64) -> u64 {
+    match t {
+        .Mat2 => {
+            let col = comp_idx / 2
+            let row = comp_idx % 2
+            col * col_stride + row * cs
+        },
+        .Mat3 => {
+            let col = comp_idx / 3
+            let row = comp_idx % 3
+            col * col_stride + row * cs
+        },
+        _ => comp_idx * cs,
+    }
+}
+
+fn is_missing_fallback_buffer(doc: Document, buffers: [Vec<u8>], bv_idx: u64) -> bool fails { Error } {
+    if bv_idx >= doc.buffer_views.len() {
+        fail Error.new(.OutOfBounds, "bufferView index out of bounds", bv_idx)
+    }
+    let bv = doc.buffer_views[bv_idx]
+    if bv.buffer >= buffers.len() {
+        if bv.buffer < doc.buffers.len() && is_meshopt_fallback_buffer(doc.buffers[bv.buffer]) {
+            return true
+        }
+        fail Error.new(.OutOfBounds, "buffer index missing from resolved buffers", bv.buffer)
+    }
+    false
+}
+
+fn is_bv_readable(doc: Document, buffers: [Vec<u8>], bv_idx: u64) -> bool fails { Error } {
+    if bv_idx >= doc.buffer_views.len() {
+        fail Error.new(.OutOfBounds, "bufferView index out of bounds", bv_idx)
+    }
+    if doc.buffer_views[bv_idx].meshopt is .Some(_) {
+        return false
+    }
+    if is_missing_fallback_buffer(doc, buffers, bv_idx)? {
+        return false
+    }
+    true
+}
+
+fn is_accessor_readable(doc: Document, buffers: [Vec<u8>], acc_idx: u64) -> bool fails { Error } {
+    if acc_idx >= doc.accessors.len() {
+        fail Error.new(.OutOfBounds, "accessor index out of bounds", acc_idx)
+    }
+    let acc = doc.accessors[acc_idx]
+    if acc.buffer_view is .Some(bv_idx) {
+        if !is_bv_readable(doc, buffers, bv_idx)? {
+            return false
+        }
+    }
+    if acc.sparse is .Some(sp) {
+        if !is_bv_readable(doc, buffers, sp.indices.buffer_view)? {
+            return false
+        }
+        if !is_bv_readable(doc, buffers, sp.values.buffer_view)? {
+            return false
+        }
+        return true
+    }
+    acc.buffer_view is .Some(_)
+}
+
+fn validate_accessor_floats_and_minmax(doc: Document, buffers: [Vec<u8>], acc_idx: u64, limits: Limits) fails { Error } {
+    let acc = doc.accessors[acc_idx]
+    if acc.buffer_view is .None && acc.sparse is .None {
+        return
+    }
+    if acc.count == 0 {
+        return
+    }
+    if acc.count > limits.max_indices {
+        fail Error.new(.LimitExceeded, "accessor count exceeds max_indices", acc_idx)
+    }
+    if !is_accessor_readable(doc, buffers, acc_idx)? {
+        return
+    }
+
+    let comp_count = acc.accessor_type.component_count()
+    let cs = acc.component_type.byte_size()
+    let col_stride = mat_col_stride(acc.accessor_type, cs)
+    let .Some(elem_size) = accessor_elem_size(acc.accessor_type, acc.component_type) else {
+        fail Error.new(.BufferOverflow, "accessor element size overflows u64", acc_idx)
+    }
+    let .Some(tight_size) = accessor_tight_elem_size(acc.accessor_type, acc.component_type) else {
+        fail Error.new(.BufferOverflow, "accessor tight element size overflows u64", acc_idx)
+    }
+
+    let has_base = acc.buffer_view is .Some(_)
+    let base_bi: u64 = 0
+    let base_off: u64 = 0
+    let base_stride: u64 = elem_size
+    if acc.buffer_view is .Some(bv_idx) {
+        let bv = doc.buffer_views[bv_idx]
+        let stride = bv.byte_stride ?? elem_size
+        let (bi, off) = checked_view_span_in_ex(doc, buffers, bv_idx, acc.byte_offset, acc.count, elem_size, tight_size, stride, acc_idx)?
+        base_bi = bi
+        base_off = off
+        base_stride = stride
+    }
+
+    let sp_targets: Vec<u64> = []
+    let sp_bi: u64 = 0
+    let sp_off: u64 = 0
+    if acc.sparse is .Some(sp) {
+        let idx_size = check_sparse_meta(doc, sp, acc.count, acc_idx)?
+        let (ibi, ibase) = checked_view_span_in_ex(doc, buffers, sp.indices.buffer_view, sp.indices.byte_offset, sp.count, idx_size, idx_size, idx_size, acc_idx)?
+        let (vbi, vbase) = checked_view_span_in_ex(doc, buffers, sp.values.buffer_view, sp.values.byte_offset, sp.count, elem_size, tight_size, elem_size, acc_idx)?
+        sp_targets = checked_sparse_indices_strict(buffers[ibi].view_of(), ibase, idx_size, sp.indices.component_type, sp.count, acc.count)?
+        sp_bi = vbi
+        sp_off = vbase
+    }
+
+    let check_float = acc.component_type == .Float
+    let check_min = acc.min.len() == comp_count
+    let check_max = acc.max.len() == comp_count
+    if !check_float && !check_min && !check_max {
+        return
+    }
+
+    let actual_min: Vec<f64> = Vec.filled<f64>(comp_count, 0.0)
+    let actual_max: Vec<f64> = Vec.filled<f64>(comp_count, 0.0)
+    let comp_offsets: Vec<u64> = Vec.with_capacity<u64>(comp_count)
+    for c in 0..comp_count {
+        comp_offsets.push(component_byte_offset(acc.accessor_type, cs, col_stride, c))
+    }
+
+    let sp_cursor: u64 = 0
+    for i in 0..acc.count {
+        let is_sparse = sp_cursor < sp_targets.len() && sp_targets[sp_cursor] == i
+        for c in 0..comp_count {
+            let co = comp_offsets[c]
+            let v: f64 = if is_sparse {
+                read_component_raw_f64(buffers[sp_bi].view_of(), sp_off + sp_cursor * elem_size + co, acc.component_type)
+            } else if has_base {
+                read_component_raw_f64(buffers[base_bi].view_of(), base_off + i * base_stride + co, acc.component_type)
+            } else {
+                0.0
+            }
+            if check_float && !is_finite_f64(v) {
+                fail Error.new(.InvalidValue, "ACCESSOR_INVALID_FLOAT: non-finite float element in accessor", acc_idx)
+            }
+            if i == 0 {
+                actual_min[c] = v
+                actual_max[c] = v
+            } else {
+                if v < actual_min[c] { actual_min[c] = v }
+                if v > actual_max[c] { actual_max[c] = v }
+            }
+        }
+        if is_sparse {
+            sp_cursor += 1
+        }
+    }
+
+    if check_min {
+        for c in 0..comp_count {
+            if check_float {
+                let act = actual_min[c].to_f32()
+                let decl = acc.min[c].to_f32()
+                if act < decl {
+                    fail Error.new(.InvalidValue, "ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND: accessor element less than declared min", acc_idx)
+                }
+                if act != decl {
+                    fail Error.new(.InvalidValue, "ACCESSOR_MIN_MISMATCH: declared accessor min does not match actual minimum", acc_idx)
+                }
+            } else {
+                if actual_min[c] < acc.min[c] {
+                    fail Error.new(.InvalidValue, "ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND: accessor element less than declared min", acc_idx)
+                }
+                if actual_min[c] != acc.min[c] {
+                    fail Error.new(.InvalidValue, "ACCESSOR_MIN_MISMATCH: declared accessor min does not match actual minimum", acc_idx)
+                }
+            }
+        }
+    }
+    if check_max {
+        for c in 0..comp_count {
+            if check_float {
+                let act = actual_max[c].to_f32()
+                let decl = acc.max[c].to_f32()
+                if act > decl {
+                    fail Error.new(.InvalidValue, "ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND: accessor element greater than declared max", acc_idx)
+                }
+                if act != decl {
+                    fail Error.new(.InvalidValue, "ACCESSOR_MAX_MISMATCH: declared accessor max does not match actual maximum", acc_idx)
+                }
+            } else {
+                if actual_max[c] > acc.max[c] {
+                    fail Error.new(.InvalidValue, "ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND: accessor element greater than declared max", acc_idx)
+                }
+                if actual_max[c] != acc.max[c] {
+                    fail Error.new(.InvalidValue, "ACCESSOR_MAX_MISMATCH: declared accessor max does not match actual maximum", acc_idx)
+                }
+            }
+        }
+    }
+}
+
+fn validate_animation_buffers(doc: Document, buffers: [Vec<u8>], limits: Limits) fails { Error } {
+    let quat_threshold: f64 = 0.00769
+    for ai in 0..doc.animations.len() {
+        let anim = doc.animations[ai]
+        for si in 0..anim.samplers.len() {
+            let smp = anim.samplers[si]
+            if is_accessor_readable(doc, buffers, smp.input)? {
+                let times = accessor_scalar_f32_in(doc, buffers, smp.input, limits)?
+                for k in 0..times.len() {
+                    let t = times[k].to_f64()
+                    if !is_finite_f64(t) {
+                        fail Error.new(.InvalidValue, "ACCESSOR_INVALID_FLOAT: non-finite animation input time", smp.input)
+                    }
+                    if t < 0.0 {
+                        fail Error.new(.InvalidValue, "ACCESSOR_ANIMATION_INPUT_NEGATIVE: animation input timestamp is negative", smp.input)
+                    }
+                    if k > 0 && t <= times[k - 1].to_f64() {
+                        fail Error.new(.InvalidValue, "ACCESSOR_ANIMATION_INPUT_NON_INCREASING: animation input timestamps must strictly increase", smp.input)
+                    }
+                }
+            }
+        }
+        for ci in 0..anim.channels.len() {
+            let ch = anim.channels[ci]
+            if ch.sampler >= anim.samplers.len() {
+                fail Error.new(.OutOfBounds, "animation channel sampler index out of bounds", ch.sampler)
+            }
+            if ch.target_path == .Rotation {
+                let smp = anim.samplers[ch.sampler]
+                if is_accessor_readable(doc, buffers, smp.output)? {
+                    let quats = accessor_vec4_in(doc, buffers, smp.output, limits)?
+                    for k in 0..quats.len() {
+                        if smp.interpolation == .CubicSpline && (k % 3) != 1 {
+                            continue
+                        }
+                        let q = quats[k]
+                        let x = q[0].to_f64()
+                        let y = q[1].to_f64()
+                        let z = q[2].to_f64()
+                        let w = q[3].to_f64()
+                        let len = std.f64.sqrt(x * x + y * y + z * z + w * w)
+                        if !is_finite_f64(len) || abs_f64_v(len - 1.0) > quat_threshold {
+                            fail Error.new(.InvalidValue, "ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION: rotation keyframe quaternion is not unit length", smp.output)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_skin_ibms(doc: Document, buffers: [Vec<u8>], limits: Limits) fails { Error } {
+    for si in 0..doc.skins.len() {
+        let skin = doc.skins[si]
+        if skin.inverse_bind_matrices is .Some(ibm_idx) {
+            if is_accessor_readable(doc, buffers, ibm_idx)? {
+                let mats = accessor_mat4_in(doc, buffers, ibm_idx, limits)?
+                for k in 0..mats.len() {
+                    let m = mats[k]
+                    if m[3].to_f64() != 0.0 || m[7].to_f64() != 0.0 || m[11].to_f64() != 0.0 || m[15].to_f64() != 1.0 {
+                        fail Error.new(.InvalidValue, "ACCESSOR_INVALID_IBM: inverseBindMatrices bottom row must be [0, 0, 0, 1]", ibm_idx)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_mesh_buffers(doc: Document, buffers: [Vec<u8>], limits: Limits) fails { Error } {
+    let vec3_threshold: f64 = 0.00674
+    for mi in 0..doc.meshes.len() {
+        let mesh = doc.meshes[mi]
+        let prims = mesh.primitives.view_of()
+
+        // Minimum joint count across all skins bound to this mesh.
+        let max_joints: u64 = 0
+        let has_skin = false
+        for ni in 0..doc.nodes.len() {
+            let nd = doc.nodes[ni]
+            if nd.mesh is .Some(nm) && nm == mi {
+                if nd.skin is .Some(si) && si < doc.skins.len() {
+                    let jc = doc.skins[si].joints.len()
+                    if !has_skin || jc < max_joints {
+                        max_joints = jc
+                        has_skin = true
+                    }
+                }
+            }
+        }
+
+        for pi in 0..prims.len() {
+            let p = prims[pi]
+            if p.draco is .Some(_) {
+                continue
+            }
+            if p.indices is .Some(idx_acc) {
+                if is_accessor_readable(doc, buffers, idx_acc)? {
+                    let ct = doc.accessors[idx_acc].component_type
+                    let indices = accessor_indices_in(doc, buffers, idx_acc, limits)?
+                    check_prim_indices_values(doc, p, indices.view_of(), ct)?
+                }
+            }
+
+            let joint_pairs: u64 = 0
+            for ai in 0..p.attributes.len() {
+                let attr = p.attributes[ai]
+                if attr.semantic == "NORMAL" {
+                    if is_accessor_readable(doc, buffers, attr.accessor)? {
+                        let norms = accessor_vec3_in(doc, buffers, attr.accessor, limits)?
+                        for k in 0..norms.len() {
+                            let n = norms[k]
+                            let x = n[0].to_f64()
+                            let y = n[1].to_f64()
+                            let z = n[2].to_f64()
+                            let len = std.f64.sqrt(x * x + y * y + z * z)
+                            if !is_finite_f64(len) || abs_f64_v(len - 1.0) > vec3_threshold {
+                                fail Error.new(.InvalidValue, "ACCESSOR_VECTOR3_NON_UNIT: NORMAL vector is not unit length", attr.accessor)
+                            }
+                        }
+                    }
+                } else if attr.semantic == "TANGENT" {
+                    if is_accessor_readable(doc, buffers, attr.accessor)? {
+                        let tangs = accessor_vec4_in(doc, buffers, attr.accessor, limits)?
+                        for k in 0..tangs.len() {
+                            let t = tangs[k]
+                            let x = t[0].to_f64()
+                            let y = t[1].to_f64()
+                            let z = t[2].to_f64()
+                            let w = t[3].to_f64()
+                            let len = std.f64.sqrt(x * x + y * y + z * z)
+                            if !is_finite_f64(len) || abs_f64_v(len - 1.0) > vec3_threshold {
+                                fail Error.new(.InvalidValue, "ACCESSOR_VECTOR3_NON_UNIT: TANGENT xyz vector is not unit length", attr.accessor)
+                            }
+                            if w != 1.0 && w != -1.0 {
+                                fail Error.new(.InvalidValue, "ACCESSOR_INVALID_SIGN: TANGENT w component must be 1.0 or -1.0", attr.accessor)
+                            }
+                        }
+                    }
+                } else if attr.semantic.starts_with("COLOR_") {
+                    if !is_accessor_readable(doc, buffers, attr.accessor)? {
+                        continue
+                    }
+                    let cacc = doc.accessors[attr.accessor]
+                    if cacc.component_type == .Float {
+                        if cacc.accessor_type == .Vec3 {
+                            let cols = accessor_vec3_in(doc, buffers, attr.accessor, limits)?
+                            for k in 0..cols.len() {
+                                for c in 0..3u64 {
+                                    let v = cols[k][c].to_f64()
+                                    if v < 0.0 || v > 1.0 {
+                                        fail Error.new(.InvalidValue, "ACCESSOR_NON_CLAMPED: COLOR float component outside [0.0, 1.0]", attr.accessor)
+                                    }
+                                }
+                            }
+                        } else if cacc.accessor_type == .Vec4 {
+                            let cols = accessor_vec4_in(doc, buffers, attr.accessor, limits)?
+                            for k in 0..cols.len() {
+                                for c in 0..4u64 {
+                                    let v = cols[k][c].to_f64()
+                                    if v < 0.0 || v > 1.0 {
+                                        fail Error.new(.InvalidValue, "ACCESSOR_NON_CLAMPED: COLOR float component outside [0.0, 1.0]", attr.accessor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if attr.semantic.starts_with("JOINTS_") {
+                    joint_pairs += 1
+                }
+            }
+
+            if has_skin && max_joints > 0 && joint_pairs > 0 {
+                let joints_sets: Vec<Vec<[u16; 4]>> = []
+                let weights_sets: Vec<Vec<[f32; 4]>> = []
+                let readable = for s in 0..joint_pairs {
+                    let .Some(ja) = primitive_attribute(p, "JOINTS_${s}") else {
+                        break false
+                    }
+                    let .Some(wa) = primitive_attribute(p, "WEIGHTS_${s}") else {
+                        break false
+                    }
+                    if !is_accessor_readable(doc, buffers, ja)? || !is_accessor_readable(doc, buffers, wa)? {
+                        break false
+                    }
+                    joints_sets.push(accessor_joints_in(doc, buffers, ja, limits)?)
+                    weights_sets.push(accessor_vec4_in(doc, buffers, wa, limits)?)
+                } else {
+                    true
+                }
+                if readable && joints_sets.len() > 0 {
+                    let vert_count = joints_sets[0].len()
+                    for v in 0..vert_count {
+                        let used_joints: Vec<u16> = []
+                        for s in 0..joint_pairs {
+                            if v >= joints_sets[s].len() || v >= weights_sets[s].len() {
+                                continue
+                            }
+                            let j4 = joints_sets[s][v]
+                            let w4 = weights_sets[s][v]
+                            for c in 0..4u64 {
+                                let jid = j4[c]
+                                let w = w4[c].to_f64()
+                                if w < 0.0 {
+                                    fail Error.new(.InvalidValue, "ACCESSOR_WEIGHTS_NEGATIVE: joint weight is negative", mi)
+                                }
+                                if jid.to_u64() >= max_joints {
+                                    fail Error.new(.InvalidValue, "ACCESSOR_JOINTS_INDEX_OOB: joint index exceeds skin joint count", jid.to_u64())
+                                }
+                                if w != 0.0 {
+                                    for prev in 0..used_joints.len() {
+                                        if used_joints[prev] == jid {
+                                            fail Error.new(.InvalidValue, "ACCESSOR_JOINTS_INDEX_DUPLICATE: duplicate joint index with non-zero weight on vertex", jid.to_u64())
+                                        }
+                                    }
+                                    used_joints.push(jid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Validate decoded buffer contents for all accessors, animations, skins, and mesh primitives.
+pub fn validate_buffers(doc: Document, buffers: [Vec<u8>], limits: Limits) fails { Error } {
+    for i in 0..doc.accessors.len() {
+        validate_accessor_floats_and_minmax(doc, buffers, i, limits)?
+    }
+    validate_animation_buffers(doc, buffers, limits)?
+    validate_skin_ibms(doc, buffers, limits)?
+    validate_mesh_buffers(doc, buffers, limits)?
+}
+
+fn read_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn matches_png_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8
+        && bytes[4] == 0x0Du8 && bytes[5] == 0x0Au8 && bytes[6] == 0x1Au8 && bytes[7] == 0x0Au8
+}
+
+fn matches_jpeg_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8
+}
+
+fn matches_webp_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 16
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+        && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8'
+        && (bytes[15] == ' ' || bytes[15] == 'L' || bytes[15] == 'X')
+}
+
+fn matches_ktx2_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 12
+        && bytes[0] == 0xABu8 && bytes[1] == 0x4Bu8 && bytes[2] == 0x54u8 && bytes[3] == 0x58u8
+        && bytes[4] == 0x20u8 && bytes[5] == 0x32u8 && bytes[6] == 0x30u8 && bytes[7] == 0xBBu8
+        && bytes[8] == 0x0Du8 && bytes[9] == 0x0Au8 && bytes[10] == 0x1Au8 && bytes[11] == 0x0Au8
+}
+
+fn validate_png_bytes(bytes: [u8]) fails { Error } {
+    if !matches_png_magic(bytes) {
+        fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid PNG signature", 0)
+    }
+    let pos: u64 = 8
+    let chunk_idx: u64 = 0
+    let saw_iend = false
+    while pos < bytes.len() {
+        let .Some(hdr_end) = checked_add(pos, 8) else {
+            fail Error.new(.BufferOverflow, "PNG chunk header offset overflows u64", pos)
+        }
+        if hdr_end > bytes.len() {
+            fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: truncated PNG chunk header", pos)
+        }
+        let chunk_len = read_u32_be(bytes, pos).to_u64()
+        let t0 = bytes[pos + 4]
+        let t1 = bytes[pos + 5]
+        let t2 = bytes[pos + 6]
+        let t3 = bytes[pos + 7]
+        let .Some(with_payload) = checked_add(hdr_end, chunk_len) else {
+            fail Error.new(.BufferOverflow, "PNG chunk length overflows u64", pos)
+        }
+        let .Some(chunk_end) = checked_add(with_payload, 4) else {
+            fail Error.new(.BufferOverflow, "PNG chunk CRC offset overflows u64", pos)
+        }
+        if chunk_end > bytes.len() {
+            fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: truncated PNG chunk body", pos)
+        }
+        if chunk_idx == 0 {
+            let is_ihdr = t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R'
+            if !is_ihdr || chunk_len != 13 {
+                fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: PNG must begin with 13-byte IHDR chunk", pos)
+            }
+        }
+        if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
+            if chunk_len != 0 {
+                fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: PNG IEND chunk must have zero length", pos)
+            }
+            // Stop at IEND without rejecting trailing bytes: Khronos glTF-Asset-Generator
+            // contains valid PNGs with trailing bytes after IEND and glTF-Validator accepts them.
+            saw_iend = true
+            break
+        }
+        pos = chunk_end
+        chunk_idx += 1
+    }
+    if !saw_iend {
+        fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: PNG missing IEND terminator", pos)
+    }
+}
+
+fn validate_jpeg_bytes(bytes: [u8]) fails { Error } {
+    if !matches_jpeg_magic(bytes) {
+        fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid JPEG SOI signature", 0)
+    }
+    let pos: u64 = 2
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFFu8 {
+            fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: expected JPEG marker prefix 0xFF", pos)
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFFu8 {
+            pos += 1
+        }
+        if pos >= bytes.len() {
+            fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: truncated JPEG marker", pos)
+        }
+        let marker = bytes[pos]
+        pos += 1
+        if marker == 0xD9u8 {
+            return
+        }
+        if marker == 0x00u8 {
+            fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid JPEG marker 0xFF00 outside scan data", pos - 1)
+        }
+        if marker == 0x01u8 || marker == 0xD8u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            continue
+        }
+        let .Some(len_end) = checked_add(pos, 2) else {
+            fail Error.new(.BufferOverflow, "JPEG segment length offset overflows u64", pos)
+        }
+        if len_end > bytes.len() {
+            fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: truncated JPEG marker segment length", pos)
+        }
+        let seg_len = read_u16_be(bytes, pos).to_u64()
+        if seg_len < 2 {
+            fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid JPEG marker segment length", pos)
+        }
+        let .Some(next_pos) = checked_add(pos, seg_len) else {
+            fail Error.new(.BufferOverflow, "JPEG segment offset overflows u64", pos)
+        }
+        if next_pos > bytes.len() {
+            fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: truncated JPEG marker segment", pos)
+        }
+        pos = next_pos
+        if marker == 0xDAu8 {
+            // Scan entropy-coded bitstream until a non-stuffed, non-restart marker.
+            while pos < bytes.len() {
+                if bytes[pos] != 0xFFu8 {
+                    pos += 1
+                    continue
+                }
+                let ff_start = pos
+                while pos < bytes.len() && bytes[pos] == 0xFFu8 {
+                    pos += 1
+                }
+                if pos >= bytes.len() {
+                    fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: truncated JPEG entropy stream", pos)
+                }
+                let next_m = bytes[pos]
+                if next_m == 0x00u8 || (next_m >= 0xD0u8 && next_m <= 0xD7u8) {
+                    pos += 1
+                    continue
+                }
+                if next_m == 0xD9u8 {
+                    return
+                }
+                // Rewind to marker prefix for outer marker dispatch (e.g. progressive JPEG).
+                pos = ff_start
+                break
+            }
+        }
+    }
+    fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: JPEG missing EOI marker", pos)
+}
+
+// Validate image container structure and termination for PNG, JPEG, WebP, and KTX2.
+pub fn validate_image_bytes(mime: Option<str>, bytes: [u8]) fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.new(.Truncated, "IMAGE_UNEXPECTED_EOS: image byte stream is empty", 0)
+    }
+    if mime is .Some(mt) {
+        match mt {
+            "image/png" => validate_png_bytes(bytes)?,
+            "image/jpeg" => validate_jpeg_bytes(bytes)?,
+            "image/webp" => {
+                if !matches_webp_magic(bytes) {
+                    fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid WebP signature", 0)
+                }
+            },
+            "image/ktx2" => {
+                if !matches_ktx2_magic(bytes) {
+                    fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid KTX2 signature", 0)
+                }
+            },
+            _ => {},
+        }
+        return
+    }
+    if matches_png_magic(bytes) {
+        validate_png_bytes(bytes)?
+    } else if matches_jpeg_magic(bytes) {
+        validate_jpeg_bytes(bytes)?
+    } else if bytes.len() >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+    {
+        if !matches_webp_magic(bytes) {
+            fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid WebP signature", 0)
+        }
+    } else if bytes.len() >= 4
+        && bytes[0] == 0xABu8 && bytes[1] == 0x4Bu8 && bytes[2] == 0x54u8 && bytes[3] == 0x58u8
+    {
+        if !matches_ktx2_magic(bytes) {
+            fail Error.new(.InvalidValue, "IMAGE_DATA_INVALID: invalid KTX2 signature", 0)
+        }
+    }
+    // Unrecognized magic when mime is omitted matches glTF-Validator warning semantics (IMAGE_UNRECOGNIZED_FORMAT).
+}

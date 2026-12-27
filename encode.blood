@@ -1,7 +1,13 @@
 namespace gltf
 
 // Deterministic glTF 2.0 JSON serializer and full Document -> GLB 2.0 encoder.
-// Reuses std.json.push_str and std.json.encode(f64) for exact RFC 8259 compliance.
+// Regenerates managed typed KHR_*/EXT_* extension entries freshly from struct fields
+// while preserving unmanaged extension keys verbatim with zero duplicate keys.
+
+struct ExtEntry {
+    key: str
+    json: str
+}
 
 fn push_key(mut out: std.bytes.Bytes, key: str, first: bool) {
     if !first { out.push_byte(',') }
@@ -33,6 +39,22 @@ fn push_u64_slice(mut out: std.bytes.Bytes, vals: [u64]) {
         out.push_u64(vals[i])
     }
     out.push_byte(']')
+}
+
+fn push_vec3_f64(mut out: std.bytes.Bytes, v: [f64; 3]) fails { Error } {
+    out.push_byte('[')
+    push_f64(mut out, v[0])?
+    out.push_byte(',')
+    push_f64(mut out, v[1])?
+    out.push_byte(',')
+    push_f64(mut out, v[2])?
+    out.push_byte(']')
+}
+
+fn bytes_to_str(move buf: std.bytes.Bytes) -> str fails { Error } {
+    buf.into_str() catch {
+        std.Malformed { at } => fail Error.new(.InvalidUtf8, "encoded JSON is not valid UTF-8", at),
+    }
 }
 
 fn component_type_code(ct: ComponentType) -> u64 {
@@ -92,21 +114,147 @@ fn path_name(p: AnimationPath) -> str {
         .Rotation => "rotation",
         .Scale => "scale",
         .Weights => "weights",
+        .Pointer => "pointer",
     }
 }
 
-fn push_raw_ext_extras(mut out: std.bytes.Bytes, ext_json: Option<str>, extras_json: Option<str>) {
+fn push_raw_ext_extras(mut out: std.bytes.Bytes, ext_json: Option<str>, extras_json: Option<str>, first: bool) {
+    let is_first = first
     if ext_json is .Some(ej) {
-        push_key(mut out, "extensions", false)
+        push_key(mut out, "extensions", is_first)
         out.push_str(ej)
+        is_first = false
     }
     if extras_json is .Some(xj) {
-        push_key(mut out, "extras", false)
+        push_key(mut out, "extras", is_first)
         out.push_str(xj)
     }
 }
 
-fn push_texture_info(mut out: std.bytes.Bytes, ti: TextureInfo) {
+fn raw_ext_has_key(raw_ext: Option<str>, key: str) -> bool {
+    let .Some(ej) = raw_ext else { return false }
+    let cur = std.json.Cursor.new(std.bytes.of_str(ej).view_of())
+    let found = cur.opt_field(key) catch {
+        std.json.Bad { .. } => return false,
+    }
+    found is .Some(_)
+}
+
+fn key_in_list(key: str, managed: [str]) -> bool {
+    for i in 0..managed.len() {
+        if managed[i] == key { return true }
+    }
+    false
+}
+
+// Emit all freshly serialized managed extension entries and preserve every unmanaged key
+// from `raw_ext` verbatim with zero duplicate keys.
+fn merge_extensions_json(raw_ext: Option<str>, managed: [str], entries: [ExtEntry]) -> Option<str> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let seen: Set<str> = Set.new<str>()
+    let is_first = true
+    out.push_byte('{')
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let kcopy = entry.key.clone()
+        if seen.insert(move kcopy) {
+            push_key(mut out, entry.key, is_first)
+            out.push_str(entry.json)
+            is_first = false
+        }
+    }
+
+    if raw_ext is .Some(ej) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(ej).view_of())
+        let kind = cur.kind() catch { b => fail wrap_json_bad(b) }
+        if kind != .Object {
+            fail Error.new(.InvalidJson, "extensions_json must be a single JSON object", 0)
+        }
+        let iter = cur
+        loop {
+            let next = iter.next_field() catch { b => fail wrap_json_bad(b) }
+            let .Some(fld) = next else { break }
+            let k = fld.key_str() catch { b => fail wrap_json_bad(b) }
+            if key_in_list(k, managed) || seen.contains(k) {
+                continue
+            }
+            let raw_bytes = fld.value.raw() catch { b => fail wrap_json_bad(b) }
+            let raw_str = std.text.from_utf8_slice(raw_bytes) catch {
+                std.Malformed { at } => fail Error.new(.InvalidUtf8, "invalid UTF-8 in raw extension value", at),
+            }
+            let k_emit = k.clone()
+            let _ = seen.insert(move k)
+            push_key(mut out, k_emit, is_first)
+            out.push_str(raw_str)
+            is_first = false
+        }
+    }
+
+    if is_first {
+        return .None
+    }
+    out.push_byte('}')
+    .Some(bytes_to_str(out)?)
+}
+
+fn push_merged_ext_extras(
+    mut out: std.bytes.Bytes,
+    raw_ext: Option<str>,
+    managed: [str],
+    entries: [ExtEntry],
+    extras_json: Option<str>,
+    first: bool,
+) fails { Error } {
+    let merged = merge_extensions_json(raw_ext, managed, entries)?
+    push_raw_ext_extras(mut out, merged, extras_json, first)
+}
+
+fn encode_ext_texture_transform(tt: TextureTransform) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let is_first = true
+    out.push_byte('{')
+    if tt.offset[0] != 0.0 || tt.offset[1] != 0.0 {
+        push_key(mut out, "offset", is_first)
+        out.push_byte('[')
+        push_f64(mut out, tt.offset[0])?
+        out.push_byte(',')
+        push_f64(mut out, tt.offset[1])?
+        out.push_byte(']')
+        is_first = false
+    }
+    if tt.rotation != 0.0 {
+        push_key(mut out, "rotation", is_first)
+        push_f64(mut out, tt.rotation)?
+        is_first = false
+    }
+    if tt.scale[0] != 1.0 || tt.scale[1] != 1.0 {
+        push_key(mut out, "scale", is_first)
+        out.push_byte('[')
+        push_f64(mut out, tt.scale[0])?
+        out.push_byte(',')
+        push_f64(mut out, tt.scale[1])?
+        out.push_byte(']')
+        is_first = false
+    }
+    if tt.tex_coord is .Some(tc) {
+        push_key(mut out, "texCoord", is_first)
+        out.push_u64(tc)
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn push_texinfo_ext(mut out: std.bytes.Bytes, tr: Option<TextureTransform>, raw_ext: Option<str>, extras_json: Option<str>) fails { Error } {
+    let managed: Vec<str> = ["KHR_texture_transform"]
+    let entries: Vec<ExtEntry> = []
+    if tr is .Some(tt) {
+        entries.push(ExtEntry { key: "KHR_texture_transform", json: encode_ext_texture_transform(tt)? })
+    }
+    push_merged_ext_extras(mut out, raw_ext, managed.view_of(), entries.view_of(), extras_json, false)?
+}
+
+fn push_texture_info(mut out: std.bytes.Bytes, ti: TextureInfo) fails { Error } {
     out.push_byte('{')
     push_key(mut out, "index", true)
     out.push_u64(ti.index)
@@ -114,7 +262,39 @@ fn push_texture_info(mut out: std.bytes.Bytes, ti: TextureInfo) {
         push_key(mut out, "texCoord", false)
         out.push_u64(ti.tex_coord)
     }
-    push_raw_ext_extras(mut out, ti.extensions_json, ti.extras_json)
+    push_texinfo_ext(mut out, ti.transform, ti.extensions_json, ti.extras_json)?
+    out.push_byte('}')
+}
+
+fn push_normal_texture_info(mut out: std.bytes.Bytes, nt: NormalTextureInfo) fails { Error } {
+    out.push_byte('{')
+    push_key(mut out, "index", true)
+    out.push_u64(nt.index)
+    if nt.tex_coord != 0 {
+        push_key(mut out, "texCoord", false)
+        out.push_u64(nt.tex_coord)
+    }
+    if nt.scale != 1.0 {
+        push_key(mut out, "scale", false)
+        push_f64(mut out, nt.scale)?
+    }
+    push_texinfo_ext(mut out, nt.transform, nt.extensions_json, nt.extras_json)?
+    out.push_byte('}')
+}
+
+fn push_occlusion_texture_info(mut out: std.bytes.Bytes, ot: OcclusionTextureInfo) fails { Error } {
+    out.push_byte('{')
+    push_key(mut out, "index", true)
+    out.push_u64(ot.index)
+    if ot.tex_coord != 0 {
+        push_key(mut out, "texCoord", false)
+        out.push_u64(ot.tex_coord)
+    }
+    if ot.strength != 1.0 {
+        push_key(mut out, "strength", false)
+        push_f64(mut out, ot.strength)?
+    }
+    push_texinfo_ext(mut out, ot.transform, ot.extensions_json, ot.extras_json)?
     out.push_byte('}')
 }
 
@@ -127,8 +307,413 @@ fn push_attr_map(mut out: std.bytes.Bytes, attrs: [Attribute]) {
     out.push_byte('}')
 }
 
+fn encode_ext_lights(lights: [Light]) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(r#"{"lights":["#)
+    for i in 0..lights.len() {
+        if i > 0 { out.push_byte(',') }
+        let light = lights[i]
+        let is_first = true
+        out.push_byte('{')
+        if light.name is .Some(nm) {
+            push_key(mut out, "name", is_first)
+            std.json.push_str(mut out, nm)
+            is_first = false
+        }
+        if light.color[0] != 1.0 || light.color[1] != 1.0 || light.color[2] != 1.0 {
+            push_key(mut out, "color", is_first)
+            push_vec3_f64(mut out, light.color)?
+            is_first = false
+        }
+        if light.intensity != 1.0 {
+            push_key(mut out, "intensity", is_first)
+            push_f64(mut out, light.intensity)?
+            is_first = false
+        }
+        if light.range is .Some(r) {
+            push_key(mut out, "range", is_first)
+            push_f64(mut out, r)?
+            is_first = false
+        }
+        match light.kind {
+            .Directional => {
+                push_key(mut out, "type", is_first)
+                std.json.push_str(mut out, "directional")
+            },
+            .Point => {
+                push_key(mut out, "type", is_first)
+                std.json.push_str(mut out, "point")
+            },
+            .Spot { inner_cone_angle, outer_cone_angle } => {
+                push_key(mut out, "type", is_first)
+                std.json.push_str(mut out, "spot")
+                push_key(mut out, "spot", false)
+                out.push_byte('{')
+                push_key(mut out, "innerConeAngle", true)
+                push_f64(mut out, inner_cone_angle)?
+                push_key(mut out, "outerConeAngle", false)
+                push_f64(mut out, outer_cone_angle)?
+                out.push_byte('}')
+            },
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_variants_root(variants: [MaterialVariant]) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(r#"{"variants":["#)
+    for i in 0..variants.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        push_key(mut out, "name", true)
+        std.json.push_str(mut out, variants[i].name)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_variants_prim(mappings: [VariantMapping]) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(r#"{"mappings":["#)
+    for i in 0..mappings.len() {
+        if i > 0 { out.push_byte(',') }
+        let mp = mappings[i]
+        out.push_byte('{')
+        push_key(mut out, "material", true)
+        out.push_u64(mp.material)
+        push_key(mut out, "variants", false)
+        push_u64_slice(mut out, mp.variants.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_draco(dr: DracoCompression) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    push_key(mut out, "bufferView", true)
+    out.push_u64(dr.buffer_view)
+    push_key(mut out, "attributes", false)
+    push_attr_map(mut out, dr.attributes.view_of())
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_meshopt(mo: MeshoptCompression) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_key(mut out, "buffer", true)
+    out.push_u64(mo.buffer)
+    if mo.byte_offset != 0 {
+        push_key(mut out, "byteOffset", false)
+        out.push_u64(mo.byte_offset)
+    }
+    push_key(mut out, "byteLength", false)
+    out.push_u64(mo.byte_length)
+    push_key(mut out, "byteStride", false)
+    out.push_u64(mo.byte_stride)
+    push_key(mut out, "count", false)
+    out.push_u64(mo.count)
+    push_key(mut out, "mode", false)
+    std.json.push_str(mut out, mo.mode)
+    if mo.filter is .Some(flt) {
+        push_key(mut out, "filter", false)
+        std.json.push_str(mut out, flt)
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_single_f64(field_name: str, v: f64) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('{')
+    push_key(mut out, field_name, true)
+    push_f64(mut out, v)?
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_clearcoat(cc: Clearcoat) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(96)
+    let is_first = true
+    out.push_byte('{')
+    if cc.factor != 0.0 {
+        push_key(mut out, "clearcoatFactor", is_first)
+        push_f64(mut out, cc.factor)?
+        is_first = false
+    }
+    if cc.texture is .Some(ti) {
+        push_key(mut out, "clearcoatTexture", is_first)
+        push_texture_info(mut out, ti)?
+        is_first = false
+    }
+    if cc.roughness_factor != 0.0 {
+        push_key(mut out, "clearcoatRoughnessFactor", is_first)
+        push_f64(mut out, cc.roughness_factor)?
+        is_first = false
+    }
+    if cc.roughness_texture is .Some(ti) {
+        push_key(mut out, "clearcoatRoughnessTexture", is_first)
+        push_texture_info(mut out, ti)?
+        is_first = false
+    }
+    if cc.normal_texture is .Some(ni) {
+        push_key(mut out, "clearcoatNormalTexture", is_first)
+        push_normal_texture_info(mut out, ni)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_sheen(sh: Sheen) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(96)
+    let is_first = true
+    out.push_byte('{')
+    if sh.color_factor[0] != 0.0 || sh.color_factor[1] != 0.0 || sh.color_factor[2] != 0.0 {
+        push_key(mut out, "sheenColorFactor", is_first)
+        push_vec3_f64(mut out, sh.color_factor)?
+        is_first = false
+    }
+    if sh.color_texture is .Some(ti) {
+        push_key(mut out, "sheenColorTexture", is_first)
+        push_texture_info(mut out, ti)?
+        is_first = false
+    }
+    if sh.roughness_factor != 0.0 {
+        push_key(mut out, "sheenRoughnessFactor", is_first)
+        push_f64(mut out, sh.roughness_factor)?
+        is_first = false
+    }
+    if sh.roughness_texture is .Some(ti) {
+        push_key(mut out, "sheenRoughnessTexture", is_first)
+        push_texture_info(mut out, ti)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_specular(sp: Specular) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(96)
+    let is_first = true
+    out.push_byte('{')
+    if sp.factor != 1.0 {
+        push_key(mut out, "specularFactor", is_first)
+        push_f64(mut out, sp.factor)?
+        is_first = false
+    }
+    if sp.texture is .Some(ti) {
+        push_key(mut out, "specularTexture", is_first)
+        push_texture_info(mut out, ti)?
+        is_first = false
+    }
+    if sp.color_factor[0] != 1.0 || sp.color_factor[1] != 1.0 || sp.color_factor[2] != 1.0 {
+        push_key(mut out, "specularColorFactor", is_first)
+        push_vec3_f64(mut out, sp.color_factor)?
+        is_first = false
+    }
+    if sp.color_texture is .Some(ti) {
+        push_key(mut out, "specularColorTexture", is_first)
+        push_texture_info(mut out, ti)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_transmission(tr: Transmission) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let is_first = true
+    out.push_byte('{')
+    if tr.factor != 0.0 {
+        push_key(mut out, "transmissionFactor", is_first)
+        push_f64(mut out, tr.factor)?
+        is_first = false
+    }
+    if tr.texture is .Some(ti) {
+        push_key(mut out, "transmissionTexture", is_first)
+        push_texture_info(mut out, ti)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_volume(vl: Volume) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(96)
+    let is_first = true
+    out.push_byte('{')
+    if vl.thickness_factor != 0.0 {
+        push_key(mut out, "thicknessFactor", is_first)
+        push_f64(mut out, vl.thickness_factor)?
+        is_first = false
+    }
+    if vl.thickness_texture is .Some(ti) {
+        push_key(mut out, "thicknessTexture", is_first)
+        push_texture_info(mut out, ti)?
+        is_first = false
+    }
+    if vl.attenuation_distance is .Some(ad) {
+        push_key(mut out, "attenuationDistance", is_first)
+        push_f64(mut out, ad)?
+        is_first = false
+    }
+    if vl.attenuation_color[0] != 1.0 || vl.attenuation_color[1] != 1.0 || vl.attenuation_color[2] != 1.0 {
+        push_key(mut out, "attenuationColor", is_first)
+        push_vec3_f64(mut out, vl.attenuation_color)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_iridescence(ir: Iridescence) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let is_first = true
+    out.push_byte('{')
+    if ir.factor != 0.0 {
+        push_key(mut out, "iridescenceFactor", is_first)
+        push_f64(mut out, ir.factor)?
+        is_first = false
+    }
+    if ir.texture is .Some(ti) {
+        push_key(mut out, "iridescenceTexture", is_first)
+        push_texture_info(mut out, ti)?
+        is_first = false
+    }
+    if ir.ior != 1.3 {
+        push_key(mut out, "iridescenceIor", is_first)
+        push_f64(mut out, ir.ior)?
+        is_first = false
+    }
+    if ir.thickness_min != 100.0 {
+        push_key(mut out, "iridescenceThicknessMinimum", is_first)
+        push_f64(mut out, ir.thickness_min)?
+        is_first = false
+    }
+    if ir.thickness_max != 400.0 {
+        push_key(mut out, "iridescenceThicknessMaximum", is_first)
+        push_f64(mut out, ir.thickness_max)?
+        is_first = false
+    }
+    if ir.thickness_texture is .Some(ti) {
+        push_key(mut out, "iridescenceThicknessTexture", is_first)
+        push_texture_info(mut out, ti)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_anisotropy(an: Anisotropy) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let is_first = true
+    out.push_byte('{')
+    if an.strength != 0.0 {
+        push_key(mut out, "anisotropyStrength", is_first)
+        push_f64(mut out, an.strength)?
+        is_first = false
+    }
+    if an.rotation != 0.0 {
+        push_key(mut out, "anisotropyRotation", is_first)
+        push_f64(mut out, an.rotation)?
+        is_first = false
+    }
+    if an.texture is .Some(ti) {
+        push_key(mut out, "anisotropyTexture", is_first)
+        push_texture_info(mut out, ti)?
+    }
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_u64_field(field_name: str, v: u64) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('{')
+    push_key(mut out, field_name, true)
+    out.push_u64(v)
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_bool_field(field_name: str, v: bool) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('{')
+    push_key(mut out, field_name, true)
+    out.push_str(if v { "true" } else { "false" })
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn encode_ext_str_field(field_name: str, v: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    push_key(mut out, field_name, true)
+    std.json.push_str(mut out, v)
+    out.push_byte('}')
+    bytes_to_str(move out)?
+}
+
+fn material_ext_entries(ext: MaterialExtensions) -> Vec<ExtEntry> fails { Error } {
+    let entries: Vec<ExtEntry> = []
+    if ext.unlit {
+        entries.push(ExtEntry { key: "KHR_materials_unlit", json: "{}" })
+    }
+    if ext.emissive_strength is .Some(v) {
+        entries.push(ExtEntry { key: "KHR_materials_emissive_strength", json: encode_ext_single_f64("emissiveStrength", v)? })
+    }
+    if ext.ior is .Some(v) {
+        entries.push(ExtEntry { key: "KHR_materials_ior", json: encode_ext_single_f64("ior", v)? })
+    }
+    if ext.dispersion is .Some(v) {
+        entries.push(ExtEntry { key: "KHR_materials_dispersion", json: encode_ext_single_f64("dispersion", v)? })
+    }
+    if ext.clearcoat is .Some(cc) {
+        entries.push(ExtEntry { key: "KHR_materials_clearcoat", json: encode_ext_clearcoat(cc)? })
+    }
+    if ext.sheen is .Some(sh) {
+        entries.push(ExtEntry { key: "KHR_materials_sheen", json: encode_ext_sheen(sh)? })
+    }
+    if ext.specular is .Some(sp) {
+        entries.push(ExtEntry { key: "KHR_materials_specular", json: encode_ext_specular(sp)? })
+    }
+    if ext.transmission is .Some(tr) {
+        entries.push(ExtEntry { key: "KHR_materials_transmission", json: encode_ext_transmission(tr)? })
+    }
+    if ext.volume is .Some(vl) {
+        entries.push(ExtEntry { key: "KHR_materials_volume", json: encode_ext_volume(vl)? })
+    }
+    if ext.iridescence is .Some(ir) {
+        entries.push(ExtEntry { key: "KHR_materials_iridescence", json: encode_ext_iridescence(ir)? })
+    }
+    if ext.anisotropy is .Some(an) {
+        entries.push(ExtEntry { key: "KHR_materials_anisotropy", json: encode_ext_anisotropy(an)? })
+    }
+    entries
+}
+
 fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.with_capacity(512)
+    let root_managed: Vec<str> = ["KHR_lights_punctual", "KHR_materials_variants"]
+    let node_managed: Vec<str> = ["KHR_lights_punctual", "KHR_node_visibility"]
+    let mat_managed: Vec<str> = [
+        "KHR_materials_unlit",
+        "KHR_materials_emissive_strength",
+        "KHR_materials_ior",
+        "KHR_materials_dispersion",
+        "KHR_materials_clearcoat",
+        "KHR_materials_sheen",
+        "KHR_materials_specular",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_iridescence",
+        "KHR_materials_anisotropy",
+    ]
+    let tex_managed: Vec<str> = ["KHR_texture_basisu"]
+    let bv_managed: Vec<str> = ["KHR_meshopt_compression", "EXT_meshopt_compression"]
+    let prim_managed: Vec<str> = ["KHR_materials_variants", "KHR_draco_mesh_compression"]
+    let anim_target_managed: Vec<str> = ["KHR_animation_pointer"]
+
     out.push_byte('{')
 
     // asset (always required)
@@ -148,7 +733,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
         push_key(mut out, "minVersion", false)
         std.json.push_str(mut out, mv)
     }
-    push_raw_ext_extras(mut out, doc.asset.extensions_json, doc.asset.extras_json)
+    push_raw_ext_extras(mut out, doc.asset.extensions_json, doc.asset.extras_json, false)
     out.push_byte('}')
 
     if doc.extensions_used.len() > 0 {
@@ -193,19 +778,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_u64_slice(mut out, sc.nodes.view_of())
                 first = false
             }
-            if !first {
-                push_raw_ext_extras(mut out, sc.extensions_json, sc.extras_json)
-            } else if sc.extensions_json is .Some(ej) {
-                push_key(mut out, "extensions", true)
-                out.push_str(ej)
-                if sc.extras_json is .Some(xj) {
-                    push_key(mut out, "extras", false)
-                    out.push_str(xj)
-                }
-            } else if sc.extras_json is .Some(xj) {
-                push_key(mut out, "extras", true)
-                out.push_str(xj)
-            }
+            push_raw_ext_extras(mut out, sc.extensions_json, sc.extras_json, first)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -257,13 +830,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 let t = nd.translation
                 if t[0] != 0.0 || t[1] != 0.0 || t[2] != 0.0 {
                     push_key(mut out, "translation", first)
-                    out.push_byte('[')
-                    push_f64(mut out, t[0])?
-                    out.push_byte(',')
-                    push_f64(mut out, t[1])?
-                    out.push_byte(',')
-                    push_f64(mut out, t[2])?
-                    out.push_byte(']')
+                    push_vec3_f64(mut out, t)?
                     first = false
                 }
                 let r = nd.rotation
@@ -283,13 +850,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 let sc = nd.scale
                 if sc[0] != 1.0 || sc[1] != 1.0 || sc[2] != 1.0 {
                     push_key(mut out, "scale", first)
-                    out.push_byte('[')
-                    push_f64(mut out, sc[0])?
-                    out.push_byte(',')
-                    push_f64(mut out, sc[1])?
-                    out.push_byte(',')
-                    push_f64(mut out, sc[2])?
-                    out.push_byte(']')
+                    push_vec3_f64(mut out, sc)?
                     first = false
                 }
             }
@@ -298,19 +859,14 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_f64_slice(mut out, nd.weights.view_of())?
                 first = false
             }
-            if !first {
-                push_raw_ext_extras(mut out, nd.extensions_json, nd.extras_json)
-            } else if nd.extensions_json is .Some(ej) {
-                push_key(mut out, "extensions", true)
-                out.push_str(ej)
-                if nd.extras_json is .Some(xj) {
-                    push_key(mut out, "extras", false)
-                    out.push_str(xj)
-                }
-            } else if nd.extras_json is .Some(xj) {
-                push_key(mut out, "extras", true)
-                out.push_str(xj)
+            let node_entries: Vec<ExtEntry> = []
+            if nd.light is .Some(lid) {
+                node_entries.push(ExtEntry { key: "KHR_lights_punctual", json: encode_ext_u64_field("light", lid)? })
             }
+            if !nd.visible || raw_ext_has_key(nd.extensions_json, "KHR_node_visibility") {
+                node_entries.push(ExtEntry { key: "KHR_node_visibility", json: encode_ext_bool_field("visible", nd.visible)? })
+            }
+            push_merged_ext_extras(mut out, nd.extensions_json, node_managed.view_of(), node_entries.view_of(), nd.extras_json, first)?
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -358,7 +914,14 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                     }
                     out.push_byte(']')
                 }
-                push_raw_ext_extras(mut out, p.extensions_json, p.extras_json)
+                let prim_entries: Vec<ExtEntry> = []
+                if p.variant_mappings.len() > 0 {
+                    prim_entries.push(ExtEntry { key: "KHR_materials_variants", json: encode_ext_variants_prim(p.variant_mappings.view_of())? })
+                }
+                if p.draco is .Some(dr) {
+                    prim_entries.push(ExtEntry { key: "KHR_draco_mesh_compression", json: encode_ext_draco(dr)? })
+                }
+                push_merged_ext_extras(mut out, p.extensions_json, prim_managed.view_of(), prim_entries.view_of(), p.extras_json, false)?
                 out.push_byte('}')
             }
             out.push_byte(']')
@@ -366,7 +929,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "weights", false)
                 push_f64_slice(mut out, mesh.weights.view_of())?
             }
-            push_raw_ext_extras(mut out, mesh.extensions_json, mesh.extras_json)
+            push_raw_ext_extras(mut out, mesh.extensions_json, mesh.extras_json, false)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -440,7 +1003,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 out.push_byte('}')
                 out.push_byte('}')
             }
-            push_raw_ext_extras(mut out, acc.extensions_json, acc.extras_json)
+            push_raw_ext_extras(mut out, acc.extensions_json, acc.extras_json, false)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -475,7 +1038,20 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "target", false)
                 out.push_u64(tg)
             }
-            push_raw_ext_extras(mut out, bv.extensions_json, bv.extras_json)
+            let bv_entries: Vec<ExtEntry> = []
+            if bv.meshopt is .Some(mo) {
+                let mo_key = if raw_ext_has_key(bv.extensions_json, "EXT_meshopt_compression") {
+                    "EXT_meshopt_compression"
+                } else if raw_ext_has_key(bv.extensions_json, "KHR_meshopt_compression") {
+                    "KHR_meshopt_compression"
+                } else if has_extension(doc, "EXT_meshopt_compression") && !has_extension(doc, "KHR_meshopt_compression") {
+                    "EXT_meshopt_compression"
+                } else {
+                    "KHR_meshopt_compression"
+                }
+                bv_entries.push(ExtEntry { key: mo_key, json: encode_ext_meshopt(mo)? })
+            }
+            push_merged_ext_extras(mut out, bv.extensions_json, bv_managed.view_of(), bv_entries.view_of(), bv.extras_json, false)?
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -500,7 +1076,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "uri", false)
                 std.json.push_str(mut out, u)
             }
-            push_raw_ext_extras(mut out, buf.extensions_json, buf.extras_json)
+            push_raw_ext_extras(mut out, buf.extensions_json, buf.extras_json, false)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -534,7 +1110,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             out.push_byte(']')
             if mat.pbr.base_color_texture is .Some(ti) {
                 push_key(mut out, "baseColorTexture", false)
-                push_texture_info(mut out, ti)
+                push_texture_info(mut out, ti)?
             }
             push_key(mut out, "metallicFactor", false)
             push_f64(mut out, mat.pbr.metallic_factor)?
@@ -542,56 +1118,26 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             push_f64(mut out, mat.pbr.roughness_factor)?
             if mat.pbr.metallic_roughness_texture is .Some(ti) {
                 push_key(mut out, "metallicRoughnessTexture", false)
-                push_texture_info(mut out, ti)
+                push_texture_info(mut out, ti)?
             }
-            push_raw_ext_extras(mut out, mat.pbr.extensions_json, mat.pbr.extras_json)
+            push_raw_ext_extras(mut out, mat.pbr.extensions_json, mat.pbr.extras_json, false)
             out.push_byte('}')
             if mat.normal_texture is .Some(nt) {
                 push_key(mut out, "normalTexture", false)
-                out.push_byte('{')
-                push_key(mut out, "index", true)
-                out.push_u64(nt.index)
-                if nt.tex_coord != 0 {
-                    push_key(mut out, "texCoord", false)
-                    out.push_u64(nt.tex_coord)
-                }
-                if nt.scale != 1.0 {
-                    push_key(mut out, "scale", false)
-                    push_f64(mut out, nt.scale)?
-                }
-                push_raw_ext_extras(mut out, nt.extensions_json, nt.extras_json)
-                out.push_byte('}')
+                push_normal_texture_info(mut out, nt)?
             }
             if mat.occlusion_texture is .Some(ot) {
                 push_key(mut out, "occlusionTexture", false)
-                out.push_byte('{')
-                push_key(mut out, "index", true)
-                out.push_u64(ot.index)
-                if ot.tex_coord != 0 {
-                    push_key(mut out, "texCoord", false)
-                    out.push_u64(ot.tex_coord)
-                }
-                if ot.strength != 1.0 {
-                    push_key(mut out, "strength", false)
-                    push_f64(mut out, ot.strength)?
-                }
-                push_raw_ext_extras(mut out, ot.extensions_json, ot.extras_json)
-                out.push_byte('}')
+                push_occlusion_texture_info(mut out, ot)?
             }
             if mat.emissive_texture is .Some(et) {
                 push_key(mut out, "emissiveTexture", false)
-                push_texture_info(mut out, et)
+                push_texture_info(mut out, et)?
             }
             let ef = mat.emissive_factor
             if ef[0] != 0.0 || ef[1] != 0.0 || ef[2] != 0.0 {
                 push_key(mut out, "emissiveFactor", false)
-                out.push_byte('[')
-                push_f64(mut out, ef[0])?
-                out.push_byte(',')
-                push_f64(mut out, ef[1])?
-                out.push_byte(',')
-                push_f64(mut out, ef[2])?
-                out.push_byte(']')
+                push_vec3_f64(mut out, ef)?
             }
             if mat.alpha_mode != .Opaque {
                 push_key(mut out, "alphaMode", false)
@@ -605,7 +1151,8 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 push_key(mut out, "doubleSided", false)
                 out.push_str("true")
             }
-            push_raw_ext_extras(mut out, mat.extensions_json, mat.extras_json)
+            let mat_entries = material_ext_entries(mat.ext)?
+            push_merged_ext_extras(mut out, mat.extensions_json, mat_managed.view_of(), mat_entries.view_of(), mat.extras_json, false)?
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -644,19 +1191,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 out.push_u64(sm.wrap_t)
                 first = false
             }
-            if !first {
-                push_raw_ext_extras(mut out, sm.extensions_json, sm.extras_json)
-            } else if sm.extensions_json is .Some(ej) {
-                push_key(mut out, "extensions", true)
-                out.push_str(ej)
-                if sm.extras_json is .Some(xj) {
-                    push_key(mut out, "extras", false)
-                    out.push_str(xj)
-                }
-            } else if sm.extras_json is .Some(xj) {
-                push_key(mut out, "extras", true)
-                out.push_str(xj)
-            }
+            push_raw_ext_extras(mut out, sm.extensions_json, sm.extras_json, first)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -690,19 +1225,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 out.push_u64(bv)
                 first = false
             }
-            if !first {
-                push_raw_ext_extras(mut out, img.extensions_json, img.extras_json)
-            } else if img.extensions_json is .Some(ej) {
-                push_key(mut out, "extensions", true)
-                out.push_str(ej)
-                if img.extras_json is .Some(xj) {
-                    push_key(mut out, "extras", false)
-                    out.push_str(xj)
-                }
-            } else if img.extras_json is .Some(xj) {
-                push_key(mut out, "extras", true)
-                out.push_str(xj)
-            }
+            push_raw_ext_extras(mut out, img.extensions_json, img.extras_json, first)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -731,19 +1254,11 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 out.push_u64(src)
                 first = false
             }
-            if !first {
-                push_raw_ext_extras(mut out, tx.extensions_json, tx.extras_json)
-            } else if tx.extensions_json is .Some(ej) {
-                push_key(mut out, "extensions", true)
-                out.push_str(ej)
-                if tx.extras_json is .Some(xj) {
-                    push_key(mut out, "extras", false)
-                    out.push_str(xj)
-                }
-            } else if tx.extras_json is .Some(xj) {
-                push_key(mut out, "extras", true)
-                out.push_str(xj)
+            let tx_entries: Vec<ExtEntry> = []
+            if tx.basisu_source is .Some(bs) {
+                tx_entries.push(ExtEntry { key: "KHR_texture_basisu", json: encode_ext_u64_field("source", bs)? })
             }
+            push_merged_ext_extras(mut out, tx.extensions_json, tex_managed.view_of(), tx_entries.view_of(), tx.extras_json, first)?
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -800,7 +1315,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                     out.push_byte('}')
                 },
             }
-            push_raw_ext_extras(mut out, cam.extensions_json, cam.extras_json)
+            push_raw_ext_extras(mut out, cam.extensions_json, cam.extras_json, false)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -831,7 +1346,7 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
             }
             push_key(mut out, "joints", first)
             push_u64_slice(mut out, sk.joints.view_of())
-            push_raw_ext_extras(mut out, sk.extensions_json, sk.extras_json)
+            push_raw_ext_extras(mut out, sk.extensions_json, sk.extras_json, false)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -885,17 +1400,30 @@ fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
                 }
                 push_key(mut out, "path", tf)
                 std.json.push_str(mut out, path_name(ch.target_path))
+                let tgt_entries: Vec<ExtEntry> = []
+                if ch.target_pointer is .Some(ptr) {
+                    tgt_entries.push(ExtEntry { key: "KHR_animation_pointer", json: encode_ext_str_field("pointer", ptr)? })
+                }
+                push_merged_ext_extras(mut out, ch.target_extensions_json, anim_target_managed.view_of(), tgt_entries.view_of(), ch.target_extras_json, false)?
                 out.push_byte('}')
+                push_raw_ext_extras(mut out, ch.extensions_json, ch.extras_json, false)
                 out.push_byte('}')
             }
             out.push_byte(']')
-            push_raw_ext_extras(mut out, an.extensions_json, an.extras_json)
+            push_raw_ext_extras(mut out, an.extensions_json, an.extras_json, false)
             out.push_byte('}')
         }
         out.push_byte(']')
     }
 
-    push_raw_ext_extras(mut out, doc.extensions_json, doc.extras_json)
+    let root_entries: Vec<ExtEntry> = []
+    if doc.lights.len() > 0 {
+        root_entries.push(ExtEntry { key: "KHR_lights_punctual", json: encode_ext_lights(doc.lights.view_of())? })
+    }
+    if doc.material_variants.len() > 0 {
+        root_entries.push(ExtEntry { key: "KHR_materials_variants", json: encode_ext_variants_root(doc.material_variants.view_of())? })
+    }
+    push_merged_ext_extras(mut out, doc.extensions_json, root_managed.view_of(), root_entries.view_of(), doc.extras_json, false)?
     out.push_byte('}')
     out.into_vec()
 }
@@ -906,7 +1434,7 @@ pub fn encode_document(doc: Document) -> Vec<u8> fails { Error } {
 }
 
 pub fn encode_document_glb(doc: Document, bin_bytes: [u8], limits: Limits) -> Vec<u8> fails { Error } {
-    validate(doc, .Some(bin_bytes.len()))?
+    validate_with_limits(doc, .Some(bin_bytes.len()), limits)?
     let json = encode_document_unchecked(doc)?
     encode_glb(json.view_of(), bin_bytes, limits)?
 }
