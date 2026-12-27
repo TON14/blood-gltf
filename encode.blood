@@ -1,0 +1,799 @@
+namespace gltf
+
+// Deterministic glTF 2.0 JSON serializer and full Document -> GLB 2.0 encoder.
+// Reuses std.json.push_str and std.json.encode(f64) for exact RFC 8259 compliance.
+
+fn push_key(mut out: std.bytes.Bytes, key: str, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+fn push_f64(mut out: std.bytes.Bytes, v: f64) fails { Error } {
+    if !is_finite_f64(v) {
+        fail Error.new(.InvalidValue, "cannot encode non-finite float to glTF JSON", 0)
+    }
+    let s = std.json.encode(v)
+    out.push_str(s)
+}
+
+fn push_f64_slice(mut out: std.bytes.Bytes, vals: [f64]) fails { Error } {
+    out.push_byte('[')
+    for i in 0..vals.len() {
+        if i > 0 { out.push_byte(',') }
+        push_f64(mut out, vals[i])?
+    }
+    out.push_byte(']')
+}
+
+fn push_u64_slice(mut out: std.bytes.Bytes, vals: [u64]) {
+    out.push_byte('[')
+    for i in 0..vals.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(vals[i])
+    }
+    out.push_byte(']')
+}
+
+fn component_type_code(ct: ComponentType) -> u64 {
+    match ct {
+        .Byte => 5120,
+        .UnsignedByte => 5121,
+        .Short => 5122,
+        .UnsignedShort => 5123,
+        .UnsignedInt => 5125,
+        .Float => 5126,
+    }
+}
+
+fn accessor_type_name(t: AccessorType) -> str {
+    match t {
+        .Scalar => "SCALAR",
+        .Vec2 => "VEC2",
+        .Vec3 => "VEC3",
+        .Vec4 => "VEC4",
+        .Mat2 => "MAT2",
+        .Mat3 => "MAT3",
+        .Mat4 => "MAT4",
+    }
+}
+
+fn primitive_mode_code(m: PrimitiveMode) -> u64 {
+    match m {
+        .Points => 0,
+        .Lines => 1,
+        .LineLoop => 2,
+        .LineStrip => 3,
+        .Triangles => 4,
+        .TriangleStrip => 5,
+        .TriangleFan => 6,
+    }
+}
+
+fn alpha_mode_name(m: AlphaMode) -> str {
+    match m {
+        .Opaque => "OPAQUE",
+        .Mask => "MASK",
+        .Blend => "BLEND",
+    }
+}
+
+fn interp_name(i: AnimationInterpolation) -> str {
+    match i {
+        .Linear => "LINEAR",
+        .Step => "STEP",
+        .CubicSpline => "CUBICSPLINE",
+    }
+}
+
+fn path_name(p: AnimationPath) -> str {
+    match p {
+        .Translation => "translation",
+        .Rotation => "rotation",
+        .Scale => "scale",
+        .Weights => "weights",
+    }
+}
+
+fn push_texture_info(mut out: std.bytes.Bytes, ti: TextureInfo) {
+    out.push_byte('{')
+    push_key(mut out, "index", true)
+    out.push_u64(ti.index)
+    if ti.tex_coord != 0 {
+        push_key(mut out, "texCoord", false)
+        out.push_u64(ti.tex_coord)
+    }
+    out.push_byte('}')
+}
+
+fn push_attr_map(mut out: std.bytes.Bytes, attrs: [Attribute]) {
+    out.push_byte('{')
+    for i in 0..attrs.len() {
+        push_key(mut out, attrs[i].semantic, i == 0)
+        out.push_u64(attrs[i].accessor)
+    }
+    out.push_byte('}')
+}
+
+fn encode_document_unchecked(doc: Document) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+
+    // asset (always required)
+    push_key(mut out, "asset", true)
+    out.push_byte('{')
+    push_key(mut out, "version", true)
+    std.json.push_str(mut out, doc.asset.version)
+    if doc.asset.generator is .Some(g) {
+        push_key(mut out, "generator", false)
+        std.json.push_str(mut out, g)
+    }
+    if doc.asset.copyright is .Some(c) {
+        push_key(mut out, "copyright", false)
+        std.json.push_str(mut out, c)
+    }
+    if doc.asset.min_version is .Some(mv) {
+        push_key(mut out, "minVersion", false)
+        std.json.push_str(mut out, mv)
+    }
+    out.push_byte('}')
+
+    if doc.extensions_used.len() > 0 {
+        push_key(mut out, "extensionsUsed", false)
+        out.push_byte('[')
+        for i in 0..doc.extensions_used.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, doc.extensions_used[i])
+        }
+        out.push_byte(']')
+    }
+    if doc.extensions_required.len() > 0 {
+        push_key(mut out, "extensionsRequired", false)
+        out.push_byte('[')
+        for i in 0..doc.extensions_required.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, doc.extensions_required[i])
+        }
+        out.push_byte(']')
+    }
+
+    if doc.scene is .Some(s) {
+        push_key(mut out, "scene", false)
+        out.push_u64(s)
+    }
+
+    if doc.scenes.len() > 0 {
+        push_key(mut out, "scenes", false)
+        out.push_byte('[')
+        for i in 0..doc.scenes.len() {
+            if i > 0 { out.push_byte(',') }
+            let sc = doc.scenes[i]
+            let first = true
+            out.push_byte('{')
+            if sc.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            if sc.nodes.len() > 0 {
+                push_key(mut out, "nodes", first)
+                push_u64_slice(mut out, sc.nodes.view_of())
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.nodes.len() > 0 {
+        push_key(mut out, "nodes", false)
+        out.push_byte('[')
+        for i in 0..doc.nodes.len() {
+            if i > 0 { out.push_byte(',') }
+            let nd = doc.nodes[i]
+            let first = true
+            out.push_byte('{')
+            if nd.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            if nd.mesh is .Some(m) {
+                push_key(mut out, "mesh", first)
+                out.push_u64(m)
+                first = false
+            }
+            if nd.camera is .Some(cam) {
+                push_key(mut out, "camera", first)
+                out.push_u64(cam)
+                first = false
+            }
+            if nd.skin is .Some(sk) {
+                push_key(mut out, "skin", first)
+                out.push_u64(sk)
+                first = false
+            }
+            if nd.children.len() > 0 {
+                push_key(mut out, "children", first)
+                push_u64_slice(mut out, nd.children.view_of())
+                first = false
+            }
+            if nd.matrix is .Some(mat) {
+                push_key(mut out, "matrix", first)
+                out.push_byte('[')
+                for k in 0..16u64 {
+                    if k > 0 { out.push_byte(',') }
+                    push_f64(mut out, mat[k])?
+                }
+                out.push_byte(']')
+                first = false
+            } else {
+                let t = nd.translation
+                if t[0] != 0.0 || t[1] != 0.0 || t[2] != 0.0 {
+                    push_key(mut out, "translation", first)
+                    out.push_byte('[')
+                    push_f64(mut out, t[0])?
+                    out.push_byte(',')
+                    push_f64(mut out, t[1])?
+                    out.push_byte(',')
+                    push_f64(mut out, t[2])?
+                    out.push_byte(']')
+                    first = false
+                }
+                let r = nd.rotation
+                if r[0] != 0.0 || r[1] != 0.0 || r[2] != 0.0 || r[3] != 1.0 {
+                    push_key(mut out, "rotation", first)
+                    out.push_byte('[')
+                    push_f64(mut out, r[0])?
+                    out.push_byte(',')
+                    push_f64(mut out, r[1])?
+                    out.push_byte(',')
+                    push_f64(mut out, r[2])?
+                    out.push_byte(',')
+                    push_f64(mut out, r[3])?
+                    out.push_byte(']')
+                    first = false
+                }
+                let sc = nd.scale
+                if sc[0] != 1.0 || sc[1] != 1.0 || sc[2] != 1.0 {
+                    push_key(mut out, "scale", first)
+                    out.push_byte('[')
+                    push_f64(mut out, sc[0])?
+                    out.push_byte(',')
+                    push_f64(mut out, sc[1])?
+                    out.push_byte(',')
+                    push_f64(mut out, sc[2])?
+                    out.push_byte(']')
+                    first = false
+                }
+            }
+            if nd.weights.len() > 0 {
+                push_key(mut out, "weights", first)
+                push_f64_slice(mut out, nd.weights.view_of())?
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.meshes.len() > 0 {
+        push_key(mut out, "meshes", false)
+        out.push_byte('[')
+        for i in 0..doc.meshes.len() {
+            if i > 0 { out.push_byte(',') }
+            let mesh = doc.meshes[i]
+            let first = true
+            out.push_byte('{')
+            if mesh.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            push_key(mut out, "primitives", first)
+            out.push_byte('[')
+            for j in 0..mesh.primitives.len() {
+                if j > 0 { out.push_byte(',') }
+                let p = mesh.primitives[j]
+                out.push_byte('{')
+                push_key(mut out, "attributes", true)
+                push_attr_map(mut out, p.attributes.view_of())
+                if p.indices is .Some(ind) {
+                    push_key(mut out, "indices", false)
+                    out.push_u64(ind)
+                }
+                if p.material is .Some(mat) {
+                    push_key(mut out, "material", false)
+                    out.push_u64(mat)
+                }
+                if p.mode != .Triangles {
+                    push_key(mut out, "mode", false)
+                    out.push_u64(primitive_mode_code(p.mode))
+                }
+                if p.targets.len() > 0 {
+                    push_key(mut out, "targets", false)
+                    out.push_byte('[')
+                    for k in 0..p.targets.len() {
+                        if k > 0 { out.push_byte(',') }
+                        push_attr_map(mut out, p.targets[k].view_of())
+                    }
+                    out.push_byte(']')
+                }
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+            if mesh.weights.len() > 0 {
+                push_key(mut out, "weights", false)
+                push_f64_slice(mut out, mesh.weights.view_of())?
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.accessors.len() > 0 {
+        push_key(mut out, "accessors", false)
+        out.push_byte('[')
+        for i in 0..doc.accessors.len() {
+            if i > 0 { out.push_byte(',') }
+            let acc = doc.accessors[i]
+            let first = true
+            out.push_byte('{')
+            if acc.buffer_view is .Some(bv) {
+                push_key(mut out, "bufferView", first)
+                out.push_u64(bv)
+                first = false
+            }
+            if acc.byte_offset != 0 {
+                push_key(mut out, "byteOffset", first)
+                out.push_u64(acc.byte_offset)
+                first = false
+            }
+            push_key(mut out, "componentType", first)
+            out.push_u64(component_type_code(acc.component_type))
+            if acc.normalized {
+                push_key(mut out, "normalized", false)
+                out.push_str("true")
+            }
+            push_key(mut out, "count", false)
+            out.push_u64(acc.count)
+            push_key(mut out, "type", false)
+            std.json.push_str(mut out, accessor_type_name(acc.accessor_type))
+            if acc.min.len() > 0 {
+                push_key(mut out, "min", false)
+                push_f64_slice(mut out, acc.min.view_of())?
+            }
+            if acc.max.len() > 0 {
+                push_key(mut out, "max", false)
+                push_f64_slice(mut out, acc.max.view_of())?
+            }
+            if acc.sparse is .Some(sp) {
+                push_key(mut out, "sparse", false)
+                out.push_byte('{')
+                push_key(mut out, "count", true)
+                out.push_u64(sp.count)
+                push_key(mut out, "indices", false)
+                out.push_byte('{')
+                push_key(mut out, "bufferView", true)
+                out.push_u64(sp.indices.buffer_view)
+                if sp.indices.byte_offset != 0 {
+                    push_key(mut out, "byteOffset", false)
+                    out.push_u64(sp.indices.byte_offset)
+                }
+                push_key(mut out, "componentType", false)
+                out.push_u64(component_type_code(sp.indices.component_type))
+                out.push_byte('}')
+                push_key(mut out, "values", false)
+                out.push_byte('{')
+                push_key(mut out, "bufferView", true)
+                out.push_u64(sp.values.buffer_view)
+                if sp.values.byte_offset != 0 {
+                    push_key(mut out, "byteOffset", false)
+                    out.push_u64(sp.values.byte_offset)
+                }
+                out.push_byte('}')
+                out.push_byte('}')
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.buffer_views.len() > 0 {
+        push_key(mut out, "bufferViews", false)
+        out.push_byte('[')
+        for i in 0..doc.buffer_views.len() {
+            if i > 0 { out.push_byte(',') }
+            let bv = doc.buffer_views[i]
+            out.push_byte('{')
+            push_key(mut out, "buffer", true)
+            out.push_u64(bv.buffer)
+            if bv.byte_offset != 0 {
+                push_key(mut out, "byteOffset", false)
+                out.push_u64(bv.byte_offset)
+            }
+            push_key(mut out, "byteLength", false)
+            out.push_u64(bv.byte_length)
+            if bv.byte_stride is .Some(st) {
+                push_key(mut out, "byteStride", false)
+                out.push_u64(st)
+            }
+            if bv.target is .Some(tg) {
+                push_key(mut out, "target", false)
+                out.push_u64(tg)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.buffers.len() > 0 {
+        push_key(mut out, "buffers", false)
+        out.push_byte('[')
+        for i in 0..doc.buffers.len() {
+            if i > 0 { out.push_byte(',') }
+            let buf = doc.buffers[i]
+            out.push_byte('{')
+            push_key(mut out, "byteLength", true)
+            out.push_u64(buf.byte_length)
+            if buf.uri is .Some(u) {
+                push_key(mut out, "uri", false)
+                std.json.push_str(mut out, u)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.materials.len() > 0 {
+        push_key(mut out, "materials", false)
+        out.push_byte('[')
+        for i in 0..doc.materials.len() {
+            if i > 0 { out.push_byte(',') }
+            let mat = doc.materials[i]
+            let first = true
+            out.push_byte('{')
+            if mat.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            push_key(mut out, "pbrMetallicRoughness", first)
+            out.push_byte('{')
+            let bc = mat.pbr.base_color_factor
+            push_key(mut out, "baseColorFactor", true)
+            out.push_byte('[')
+            push_f64(mut out, bc[0])?
+            out.push_byte(',')
+            push_f64(mut out, bc[1])?
+            out.push_byte(',')
+            push_f64(mut out, bc[2])?
+            out.push_byte(',')
+            push_f64(mut out, bc[3])?
+            out.push_byte(']')
+            if mat.pbr.base_color_texture is .Some(ti) {
+                push_key(mut out, "baseColorTexture", false)
+                push_texture_info(mut out, ti)
+            }
+            push_key(mut out, "metallicFactor", false)
+            push_f64(mut out, mat.pbr.metallic_factor)?
+            push_key(mut out, "roughnessFactor", false)
+            push_f64(mut out, mat.pbr.roughness_factor)?
+            if mat.pbr.metallic_roughness_texture is .Some(ti) {
+                push_key(mut out, "metallicRoughnessTexture", false)
+                push_texture_info(mut out, ti)
+            }
+            out.push_byte('}')
+            if mat.normal_texture is .Some(nt) {
+                push_key(mut out, "normalTexture", false)
+                out.push_byte('{')
+                push_key(mut out, "index", true)
+                out.push_u64(nt.index)
+                if nt.tex_coord != 0 {
+                    push_key(mut out, "texCoord", false)
+                    out.push_u64(nt.tex_coord)
+                }
+                if nt.scale != 1.0 {
+                    push_key(mut out, "scale", false)
+                    push_f64(mut out, nt.scale)?
+                }
+                out.push_byte('}')
+            }
+            if mat.occlusion_texture is .Some(ot) {
+                push_key(mut out, "occlusionTexture", false)
+                out.push_byte('{')
+                push_key(mut out, "index", true)
+                out.push_u64(ot.index)
+                if ot.tex_coord != 0 {
+                    push_key(mut out, "texCoord", false)
+                    out.push_u64(ot.tex_coord)
+                }
+                if ot.strength != 1.0 {
+                    push_key(mut out, "strength", false)
+                    push_f64(mut out, ot.strength)?
+                }
+                out.push_byte('}')
+            }
+            if mat.emissive_texture is .Some(et) {
+                push_key(mut out, "emissiveTexture", false)
+                push_texture_info(mut out, et)
+            }
+            let ef = mat.emissive_factor
+            if ef[0] != 0.0 || ef[1] != 0.0 || ef[2] != 0.0 {
+                push_key(mut out, "emissiveFactor", false)
+                out.push_byte('[')
+                push_f64(mut out, ef[0])?
+                out.push_byte(',')
+                push_f64(mut out, ef[1])?
+                out.push_byte(',')
+                push_f64(mut out, ef[2])?
+                out.push_byte(']')
+            }
+            if mat.alpha_mode != .Opaque {
+                push_key(mut out, "alphaMode", false)
+                std.json.push_str(mut out, alpha_mode_name(mat.alpha_mode))
+            }
+            if mat.alpha_cutoff != 0.5 {
+                push_key(mut out, "alphaCutoff", false)
+                push_f64(mut out, mat.alpha_cutoff)?
+            }
+            if mat.double_sided {
+                push_key(mut out, "doubleSided", false)
+                out.push_str("true")
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.samplers.len() > 0 {
+        push_key(mut out, "samplers", false)
+        out.push_byte('[')
+        for i in 0..doc.samplers.len() {
+            if i > 0 { out.push_byte(',') }
+            let sm = doc.samplers[i]
+            let first = true
+            out.push_byte('{')
+            if sm.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            if sm.mag_filter is .Some(mf) {
+                push_key(mut out, "magFilter", first)
+                out.push_u64(mf)
+                first = false
+            }
+            if sm.min_filter is .Some(mf) {
+                push_key(mut out, "minFilter", first)
+                out.push_u64(mf)
+                first = false
+            }
+            if sm.wrap_s != 10497 {
+                push_key(mut out, "wrapS", first)
+                out.push_u64(sm.wrap_s)
+                first = false
+            }
+            if sm.wrap_t != 10497 {
+                push_key(mut out, "wrapT", first)
+                out.push_u64(sm.wrap_t)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.images.len() > 0 {
+        push_key(mut out, "images", false)
+        out.push_byte('[')
+        for i in 0..doc.images.len() {
+            if i > 0 { out.push_byte(',') }
+            let img = doc.images[i]
+            let first = true
+            out.push_byte('{')
+            if img.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            if img.uri is .Some(u) {
+                push_key(mut out, "uri", first)
+                std.json.push_str(mut out, u)
+                first = false
+            }
+            if img.mime_type is .Some(mt) {
+                push_key(mut out, "mimeType", first)
+                std.json.push_str(mut out, mt)
+                first = false
+            }
+            if img.buffer_view is .Some(bv) {
+                push_key(mut out, "bufferView", first)
+                out.push_u64(bv)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.textures.len() > 0 {
+        push_key(mut out, "textures", false)
+        out.push_byte('[')
+        for i in 0..doc.textures.len() {
+            if i > 0 { out.push_byte(',') }
+            let tx = doc.textures[i]
+            let first = true
+            out.push_byte('{')
+            if tx.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            if tx.sampler is .Some(s) {
+                push_key(mut out, "sampler", first)
+                out.push_u64(s)
+                first = false
+            }
+            if tx.source is .Some(src) {
+                push_key(mut out, "source", first)
+                out.push_u64(src)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.cameras.len() > 0 {
+        push_key(mut out, "cameras", false)
+        out.push_byte('[')
+        for i in 0..doc.cameras.len() {
+            if i > 0 { out.push_byte(',') }
+            let cam = doc.cameras[i]
+            let first = true
+            out.push_byte('{')
+            if cam.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            match cam.kind {
+                .Perspective { aspect_ratio, yfov, zfar, znear } => {
+                    push_key(mut out, "type", first)
+                    out.push_str("\"perspective\"")
+                    push_key(mut out, "perspective", false)
+                    out.push_byte('{')
+                    let pf = true
+                    if aspect_ratio is .Some(ar) {
+                        push_key(mut out, "aspectRatio", pf)
+                        push_f64(mut out, ar)?
+                        pf = false
+                    }
+                    push_key(mut out, "yfov", pf)
+                    push_f64(mut out, yfov)?
+                    if zfar is .Some(zf) {
+                        push_key(mut out, "zfar", false)
+                        push_f64(mut out, zf)?
+                    }
+                    push_key(mut out, "znear", false)
+                    push_f64(mut out, znear)?
+                    out.push_byte('}')
+                },
+                .Orthographic { xmag, ymag, zfar, znear } => {
+                    push_key(mut out, "type", first)
+                    out.push_str("\"orthographic\"")
+                    push_key(mut out, "orthographic", false)
+                    out.push_byte('{')
+                    push_key(mut out, "xmag", true)
+                    push_f64(mut out, xmag)?
+                    push_key(mut out, "ymag", false)
+                    push_f64(mut out, ymag)?
+                    push_key(mut out, "zfar", false)
+                    push_f64(mut out, zfar)?
+                    push_key(mut out, "znear", false)
+                    push_f64(mut out, znear)?
+                    out.push_byte('}')
+                },
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.skins.len() > 0 {
+        push_key(mut out, "skins", false)
+        out.push_byte('[')
+        for i in 0..doc.skins.len() {
+            if i > 0 { out.push_byte(',') }
+            let sk = doc.skins[i]
+            let first = true
+            out.push_byte('{')
+            if sk.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            if sk.inverse_bind_matrices is .Some(ibm) {
+                push_key(mut out, "inverseBindMatrices", first)
+                out.push_u64(ibm)
+                first = false
+            }
+            if sk.skeleton is .Some(s) {
+                push_key(mut out, "skeleton", first)
+                out.push_u64(s)
+                first = false
+            }
+            push_key(mut out, "joints", first)
+            push_u64_slice(mut out, sk.joints.view_of())
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if doc.animations.len() > 0 {
+        push_key(mut out, "animations", false)
+        out.push_byte('[')
+        for i in 0..doc.animations.len() {
+            if i > 0 { out.push_byte(',') }
+            let an = doc.animations[i]
+            let first = true
+            out.push_byte('{')
+            if an.name is .Some(nm) {
+                push_key(mut out, "name", first)
+                std.json.push_str(mut out, nm)
+                first = false
+            }
+            push_key(mut out, "samplers", first)
+            out.push_byte('[')
+            for j in 0..an.samplers.len() {
+                if j > 0 { out.push_byte(',') }
+                let s = an.samplers[j]
+                out.push_byte('{')
+                push_key(mut out, "input", true)
+                out.push_u64(s.input)
+                push_key(mut out, "output", false)
+                out.push_u64(s.output)
+                if s.interpolation != .Linear {
+                    push_key(mut out, "interpolation", false)
+                    std.json.push_str(mut out, interp_name(s.interpolation))
+                }
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+            push_key(mut out, "channels", false)
+            out.push_byte('[')
+            for j in 0..an.channels.len() {
+                if j > 0 { out.push_byte(',') }
+                let ch = an.channels[j]
+                out.push_byte('{')
+                push_key(mut out, "sampler", true)
+                out.push_u64(ch.sampler)
+                push_key(mut out, "target", false)
+                out.push_byte('{')
+                let tf = true
+                if ch.target_node is .Some(tn) {
+                    push_key(mut out, "node", tf)
+                    out.push_u64(tn)
+                    tf = false
+                }
+                push_key(mut out, "path", tf)
+                std.json.push_str(mut out, path_name(ch.target_path))
+                out.push_byte('}')
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    out.push_byte('}')
+    out.into_vec()
+}
+
+pub fn encode_document(doc: Document) -> Vec<u8> fails { Error } {
+    validate(doc, .None)?
+    encode_document_unchecked(doc)?
+}
+
+pub fn encode_document_glb(doc: Document, bin_bytes: [u8], limits: Limits) -> Vec<u8> fails { Error } {
+    validate(doc, .Some(bin_bytes.len()))?
+    let json = encode_document_unchecked(doc)?
+    encode_glb(json.view_of(), bin_bytes, limits)?
+}

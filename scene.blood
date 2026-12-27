@@ -1,0 +1,188 @@
+namespace gltf
+
+// Column-major 4x4 matrix math matching glTF 2.0 conventions.
+
+pub fn mat4_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+pub fn mat4_mul(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let out: [f64; 16] = [0.0; 16]
+    for col in 0..4u64 {
+        for row in 0..4u64 {
+            let sum: f64 = 0.0
+            for k in 0..4u64 {
+                sum += a[k * 4 + row] * b[col * 4 + k]
+            }
+            out[col * 4 + row] = sum
+        }
+    }
+    out
+}
+
+pub fn trs_to_mat4(t: [f64; 3], r: [f64; 4], s: [f64; 3]) -> [f64; 16] {
+    let x = r[0]
+    let y = r[1]
+    let z = r[2]
+    let w = r[3]
+
+    let x2 = x + x
+    let y2 = y + y
+    let z2 = z + z
+
+    let xx = x * x2
+    let xy = x * y2
+    let xz = x * z2
+    let yy = y * y2
+    let yz = y * z2
+    let zz = z * z2
+    let wx = w * x2
+    let wy = w * y2
+    let wz = w * z2
+
+    let sx = s[0]
+    let sy = s[1]
+    let sz = s[2]
+
+    [
+        (1.0 - (yy + zz)) * sx, (xy + wz) * sx,         (xz - wy) * sx,         0.0,
+        (xy - wz) * sy,         (1.0 - (xx + zz)) * sy, (yz + wx) * sy,         0.0,
+        (xz + wy) * sz,         (yz - wx) * sz,         (1.0 - (xx + yy)) * sz, 0.0,
+        t[0],                   t[1],                   t[2],                   1.0,
+    ]
+}
+
+pub fn node_local_matrix(node: Node) -> [f64; 16] {
+    if node.matrix is .Some(m) {
+        m
+    } else {
+        trs_to_mat4(node.translation, node.rotation, node.scale)
+    }
+}
+
+// Compute column-major world matrix for every node in the document.
+// Iterative traversal; fails cleanly if a cycle or out-of-bounds child exists.
+pub fn world_matrices(doc: Document) -> Vec<[f64; 16]> fails { Error } {
+    let n = doc.nodes.len()
+    let has_parent: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        for j in 0..doc.nodes[i].children.len() {
+            let child = doc.nodes[i].children[j]
+            if child >= n {
+                fail Error.new(.OutOfBounds, "node.children index out of bounds", child)
+            }
+            has_parent[child] = true
+        }
+    }
+
+    let worlds: Vec<[f64; 16]> = Vec.filled<[f64; 16]>(n, mat4_identity())
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let stack: Vec<u64> = []
+
+    for i in 0..n {
+        if !has_parent[i] {
+            worlds[i] = node_local_matrix(doc.nodes[i])
+            visited[i] = true
+            stack.push(i)
+        }
+    }
+
+    while stack.len() > 0 {
+        let u = stack.pop() ?? 0
+        let parent_w = worlds[u]
+        for j in 0..doc.nodes[u].children.len() {
+            let v = doc.nodes[u].children[j]
+            if visited[v] {
+                fail Error.new(.InvalidValue, "node has multiple parents (scene graph must be a tree)", v)
+            }
+            visited[v] = true
+            worlds[v] = mat4_mul(parent_w, node_local_matrix(doc.nodes[v]))
+            stack.push(v)
+        }
+    }
+
+    for i in 0..n {
+        if !visited[i] {
+            fail Error.new(.NodeCycle, "disconnected cycle detected in node hierarchy", i)
+        }
+    }
+    worlds
+}
+
+// Compute axis-aligned bounding box (min, max) over all POSITION attributes in a mesh.
+pub fn mesh_bounds(doc: Document, buffers: [Vec<u8>], mesh_index: u64, limits: Limits) -> Option<([f32; 3], [f32; 3])> fails { Error } {
+    if mesh_index >= doc.meshes.len() {
+        fail Error.new(.OutOfBounds, "mesh index out of bounds", mesh_index)
+    }
+    let prims = doc.meshes[mesh_index].primitives.view_of()
+    let has_any = false
+    let lo: [f32; 3] = [0.0, 0.0, 0.0]
+    let hi: [f32; 3] = [0.0, 0.0, 0.0]
+    for j in 0..prims.len() {
+        if primitive_attribute(prims[j], "POSITION") is .Some(pos_acc) {
+            let pts = accessor_vec3_in(doc, buffers, pos_acc, limits)?
+            for k in 0..pts.len() {
+                let p = pts[k]
+                if !is_finite_f64(p[0].to_f64()) || !is_finite_f64(p[1].to_f64()) || !is_finite_f64(p[2].to_f64()) {
+                    fail Error.new(.InvalidValue, "non-finite POSITION coordinate in mesh_bounds", pos_acc)
+                }
+                if !has_any {
+                    lo = p
+                    hi = p
+                    has_any = true
+                } else {
+                    if p[0] < lo[0] { lo[0] = p[0] }
+                    if p[1] < lo[1] { lo[1] = p[1] }
+                    if p[2] < lo[2] { lo[2] = p[2] }
+                    if p[0] > hi[0] { hi[0] = p[0] }
+                    if p[1] > hi[1] { hi[1] = p[1] }
+                    if p[2] > hi[2] { hi[2] = p[2] }
+                }
+            }
+        }
+    }
+    if has_any { .Some((lo, hi)) } else { .None }
+}
+
+// Compute skinning joint matrices: world[joint] * inverseBindMatrix[i].
+pub fn skin_matrices(doc: Document, world_mats: [[f64; 16]], buffers: [Vec<u8>], skin_index: u64, limits: Limits) -> Vec<[f64; 16]> fails { Error } {
+    if skin_index >= doc.skins.len() {
+        fail Error.new(.OutOfBounds, "skin index out of bounds", skin_index)
+    }
+    let skin = doc.skins[skin_index]
+    let count = skin.joints.len()
+    let out: Vec<[f64; 16]> = Vec.with_capacity<[f64; 16]>(count)
+    let has_ibm = skin.inverse_bind_matrices is .Some(_)
+    let ibms: Vec<[f32; 16]> = if skin.inverse_bind_matrices is .Some(ibm_idx) {
+        accessor_mat4_in(doc, buffers, ibm_idx, limits)?
+    } else {
+        []
+    }
+    if has_ibm && ibms.len() < count {
+        fail Error.new(.InvalidValue, "skin.inverseBindMatrices count < joints count", skin_index)
+    }
+    for i in 0..count {
+        let joint_node = skin.joints[i]
+        if joint_node >= world_mats.len() {
+            fail Error.new(.OutOfBounds, "skin joint node out of world_mats bounds", joint_node)
+        }
+        let ibm: [f64; 16] = if i < ibms.len() {
+            let m = ibms[i]
+            [
+                m[0].to_f64(), m[1].to_f64(), m[2].to_f64(), m[3].to_f64(),
+                m[4].to_f64(), m[5].to_f64(), m[6].to_f64(), m[7].to_f64(),
+                m[8].to_f64(), m[9].to_f64(), m[10].to_f64(), m[11].to_f64(),
+                m[12].to_f64(), m[13].to_f64(), m[14].to_f64(), m[15].to_f64(),
+            ]
+        } else {
+            mat4_identity()
+        }
+        out.push(mat4_mul(world_mats[joint_node], ibm))
+    }
+    out
+}

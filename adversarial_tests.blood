@@ -1,0 +1,207 @@
+namespace gltf
+
+// Adversarial, spec-edge-case, and normalized-integer validation tests.
+
+fn expect_err(json: str, want: Error.Kind) fails { Error } {
+    let bytes = std.bytes.of_str(json)
+    let got: Option<Error.Kind> = try {
+        let _ = parse(bytes.view_of(), Limits.default())?
+        .None
+    } catch {
+        e => .Some(e.kind),
+    }
+    let .Some(actual) = got else {
+        fail Error.new(.InvalidValue, "expected parse error but document was accepted", 0)
+    }
+    assert actual == want
+}
+
+test "adversarial: rejects duplicate parent DAG (scene graph must be forest)" {
+    expect_err(r#"{"asset":{"version":"2.0"},"nodes":[{"children":[2]},{"children":[2]},{}]}"#, .InvalidValue)?
+}
+
+test "adversarial: rejects self-loop and disconnected cycle" {
+    expect_err(r#"{"asset":{"version":"2.0"},"nodes":[{"children":[0]}]}"#, .NodeCycle)?
+    expect_err(r#"{"asset":{"version":"2.0"},"nodes":[{},{"children":[2]},{"children":[1]}]}"#, .NodeCycle)?
+}
+
+test "adversarial: rejects bad animation input/output types and counts" {
+    // input must be SCALAR FLOAT (not VEC3)
+    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"VEC3"},{"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .TypeMismatch)?
+    // CUBICSPLINE requires output.count == input.count * 3
+    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"SCALAR"},{"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"samplers":[{"input":0,"output":1,"interpolation":"CUBICSPLINE"}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .InvalidValue)?
+    // translation output must be VEC3 FLOAT (not VEC4)
+    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":2,"type":"SCALAR"},{"componentType":5126,"count":2,"type":"VEC4"}],"animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#, .TypeMismatch)?
+}
+
+test "adversarial: rejects unaligned accessor byteOffset and mismatched min/max len" {
+    expect_err(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":32}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":32}],"accessors":[{"bufferView":0,"byteOffset":2,"componentType":5126,"count":1,"type":"VEC3"}]}"#, .InvalidValue)?
+    expect_err(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":1,"type":"VEC3","min":[0.0,0.0]}]}"#, .InvalidValue)?
+}
+
+test "adversarial: rejects bad sparse specs and out-of-bounds sparse indices" {
+    // count == 0
+    expect_err(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":16}],"accessors":[{"componentType":5126,"count":2,"type":"SCALAR","sparse":{"count":0,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":0}}}]}"#, .InvalidValue)?
+    // sparse.count > accessor.count
+    expect_err(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":16}],"accessors":[{"componentType":5126,"count":1,"type":"SCALAR","sparse":{"count":2,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":0}}}]}"#, .InvalidValue)?
+    // sparse index points past accessor.count at read time
+    let bin: Vec<u8> = [5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8, 0x3Fu8] // idx=5 >= count=2
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":8}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":2},{"buffer":0,"byteOffset":4,"byteLength":4}],"accessors":[{"componentType":5126,"count":2,"type":"SCALAR","sparse":{"count":1,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":1}}}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), Limits.default())?
+    let k: Error.Kind = try {
+        let _ = accessor_scalar_f32(doc, bin.view_of(), 0, Limits.default())?
+        .InvalidValue
+    } catch { e => e.kind }
+    assert k == .OutOfBounds
+}
+
+test "adversarial: rejects bad sampler filters, camera params, and image conflicts" {
+    expect_err(r#"{"asset":{"version":"2.0"},"samplers":[{"magFilter":1234}]}"#, .InvalidValue)?
+    expect_err(r#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"yfov":0.0,"znear":0.1}}]}"#, .InvalidValue)?
+    expect_err(r#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":10.0,"zfar":1.0}}]}"#, .InvalidValue)?
+    expect_err(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4}],"images":[{"bufferView":0}]}"#, .MissingField)?
+    expect_err(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4}],"images":[{"bufferView":0,"mimeType":"image/png","uri":"data:image/png;base64,AA=="}]}"#, .InvalidValue)?
+}
+
+test "adversarial: rejects unknown extensionsRequired via check_required_extensions" {
+    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"]}"#).view_of(), Limits.default())?
+    let k: Error.Kind = try {
+        check_required_extensions(doc, ["KHR_lights_punctual"])?
+        .InvalidValue
+    } catch { e => e.kind }
+    assert k == .UnsupportedExtension
+    check_required_extensions(doc, ["KHR_draco_mesh_compression"])?
+}
+
+test "adversarial: rejects invalid UTF-8, trailing bytes, and u64 overflow in GLB" {
+    let limits = Limits.default()
+    // Valid JSON + 1 trailing garbage byte after BIN chunk
+    let glb = encode_glb(std.bytes.of_str(r#"{"asset":{"version":"2.0"}}"#).view_of(), [1u8, 2u8, 3u8, 4u8], limits)?
+    glb.push(0xFFu8)
+    // Update total length header to match so we specifically hit trailing-byte check
+    let new_len = glb.len().to_u32()
+    glb[8] = (new_len & 0xFF).to_u8()
+    glb[9] = ((new_len >> 8) & 0xFF).to_u8()
+    glb[10] = ((new_len >> 16) & 0xFF).to_u8()
+    glb[11] = ((new_len >> 24) & 0xFF).to_u8()
+    let k1: Error.Kind = try { let _ = parse_glb(glb.view_of(), limits)?; .InvalidValue } catch { e => e.kind }
+    assert k1 == .InvalidChunk
+
+    // Invalid UTF-8 in JSON chunk
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8, 0xFCu8]
+    let k2: Error.Kind = try { let _ = encode_glb(bad_utf8.view_of(), [], limits)?; .InvalidValue } catch { e => e.kind }
+    assert k2 == .InvalidUtf8
+
+    // Overflow in checked_add / checked_mul
+    assert checked_add(std.u64.MAX, 1) is .None
+    assert checked_mul(std.u64.MAX, 2) is .None
+    expect_err(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":100}],"bufferViews":[{"buffer":0,"byteOffset":18446744073709551610,"byteLength":10}]}"#, .BufferOverflow)?
+}
+
+test "adversarial: rejects invalid base64 and non-data URIs" {
+    let limits = Limits.default()
+    let k1: Error.Kind = try { let _ = decode_data_uri("https://evil.example/x.bin", limits)?; .InvalidValue } catch { e => e.kind }
+    assert k1 == .InvalidValue
+    let k2: Error.Kind = try { let _ = decode_data_uri("data:application/octet-stream;base64,!!!not-base64!!!", limits)?; .InvalidValue } catch { e => e.kind }
+    assert k2 == .InvalidBase64
+}
+
+test "adversarial: normalized u8/i8/u16/i16 decoding matches glTF 2.0 §3.11" {
+    // u8: [0, 255] -> [0.0, 1.0]
+    // i8: [-128, -127, 0, 127] -> [-1.0, -1.0, 0.0, 1.0]
+    // u16: [0, 65535] -> [0.0, 1.0]
+    // i16: [-32768, 32767] -> [-1.0, 1.0]
+    let bin: Vec<u8> = [
+        0u8, 255u8, 0u8, 0u8,
+        128u8, 129u8, 0u8, 127u8,
+        0u8, 0u8, 255u8, 255u8,
+        0u8, 128u8, 255u8, 127u8,
+    ]
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":2},{"buffer":0,"byteOffset":4,"byteLength":4},{"buffer":0,"byteOffset":8,"byteLength":4},{"buffer":0,"byteOffset":12,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5121,"normalized":true,"count":2,"type":"SCALAR"},{"bufferView":1,"componentType":5120,"normalized":true,"count":4,"type":"SCALAR"},{"bufferView":2,"componentType":5123,"normalized":true,"count":2,"type":"SCALAR"},{"bufferView":3,"componentType":5122,"normalized":true,"count":2,"type":"SCALAR"}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), Limits.default())?
+
+    let u8v = accessor_scalar_f32(doc, bin.view_of(), 0, Limits.default())?
+    assert u8v[0] == 0.0 && u8v[1] == 1.0
+    let i8v = accessor_scalar_f32(doc, bin.view_of(), 1, Limits.default())?
+    assert i8v[0] == -1.0 && i8v[1] == -1.0 && i8v[2] == 0.0 && i8v[3] == 1.0
+    let u16v = accessor_scalar_f32(doc, bin.view_of(), 2, Limits.default())?
+    assert u16v[0] == 0.0 && u16v[1] == 1.0
+    let i16v = accessor_scalar_f32(doc, bin.view_of(), 3, Limits.default())?
+    assert i16v[0] == -1.0 && i16v[1] == 1.0
+}
+
+test "adversarial: zero-initialized accessor without bufferView and encode_document round-trip" {
+    let json = r#"{"asset":{"version":"2.0","generator":"test"},"accessors":[{"componentType":5126,"count":4,"type":"VEC3"}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), Limits.default())?
+    let pts = accessor_vec3(doc, [], 0, Limits.default())?
+    assert pts.len() == 4
+    for i in 0..4u64 {
+        assert pts[i][0] == 0.0 && pts[i][1] == 0.0 && pts[i][2] == 0.0
+    }
+    let reencoded = encode_document(doc)?
+    let doc2 = parse(reencoded.view_of(), Limits.default())?
+    assert doc2.accessors.len() == 1
+    assert doc2.accessors[0].buffer_view is .None
+    assert doc2.accessors[0].count == 4
+}
+
+test "adversarial: unvalidated Document with OOB bufferView or POSITION never panics" {
+    let limits = Limits.default()
+    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":1,"type":"VEC3"}]}"#).view_of(), limits)?
+    doc.accessors[0].buffer_view = .Some(99)
+    let k1: Error.Kind = try { let _ = accessor_vec3(doc, [], 0, limits)?; .InvalidValue } catch { e => e.kind }
+    assert k1 == .OutOfBounds
+    let k2: Error.Kind = try { let _ = accessor_vec3_in(doc, [], 0, limits)?; .InvalidValue } catch { e => e.kind }
+    assert k2 == .OutOfBounds
+}
+
+test "adversarial: decode_data_uri handles max_bin_bytes=1, u64::MAX, and case-insensitive scheme" {
+    let tiny = Limits { max_file_bytes: 100, max_json_bytes: 100, max_bin_bytes: 1, max_items: 10, max_indices: 10 }
+    let (mime, bytes) = decode_data_uri("DATA:application/octet-stream;BASE64,AA==", tiny)?
+    assert mime == "application/octet-stream"
+    assert bytes.len() == 1 && bytes[0] == 0u8
+
+    let huge = Limits { max_file_bytes: std.u64.MAX, max_json_bytes: std.u64.MAX, max_bin_bytes: std.u64.MAX, max_items: 10, max_indices: 10 }
+    let (_, b2) = decode_data_uri("data:;base64,AQID", huge)?
+    assert b2.len() == 3 && b2[0] == 1u8 && b2[1] == 2u8 && b2[2] == 3u8
+}
+
+test "adversarial: encode_glb enforces post-padding limits and parse_glb rejects unaligned chunks" {
+    let tight = Limits { max_file_bytes: 1024, max_json_bytes: 27, max_bin_bytes: 1024, max_items: 10, max_indices: 10 }
+    let json27 = std.bytes.of_str(r#"{"asset":{"version":"2.0"}}"#)
+    let k1: Error.Kind = try { let _ = encode_glb(json27.view_of(), [], tight)?; .InvalidValue } catch { e => e.kind }
+    assert k1 == .LimitExceeded
+
+    // Reject unaligned GLB JSON chunk length (27 % 4 != 0)
+    let bad: Vec<u8> = Vec.with_capacity<u8>(47)
+    let hdr = encode_glb(json27.view_of(), [], Limits.default())?
+    bad.push(hdr[0])
+    for i in 1..12u64 { bad.push(hdr[i]) }
+    // Rewrite total=47 and json_len=27
+    bad[8] = 47u8
+    bad[9] = 0u8
+    bad[10] = 0u8
+    bad[11] = 0u8
+    bad.push(27u8)
+    bad.push(0u8)
+    bad.push(0u8)
+    bad.push(0u8)
+    for i in 16..20u64 { bad.push(hdr[i]) }
+    for i in 0..27u64 { bad.push(json27[i]) }
+    let k2: Error.Kind = try { let _ = parse_glb(bad.view_of(), Limits.default())?; .InvalidValue } catch { e => e.kind }
+    assert k2 == .InvalidChunk
+}
+
+test "adversarial: encode_document_glb rejects empty BIN when buffer[0] requires bytes" {
+    let doc = parse(std.bytes.of_str(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}]}"#).view_of(), Limits.default())?
+    let k: Error.Kind = try { let _ = encode_document_glb(doc, [], Limits.default())?; .InvalidValue } catch { e => e.kind }
+    assert k == .Truncated
+}
+
+test "adversarial: sparse indices must be strictly increasing" {
+    let bin: Vec<u8> = [1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0x80u8, 0x3Fu8, 0u8, 0u8, 0x80u8, 0x3Fu8] // [1, 1] duplicate!
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4},{"buffer":0,"byteOffset":4,"byteLength":8}],"accessors":[{"componentType":5126,"count":4,"type":"SCALAR","sparse":{"count":2,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":1}}}]}"#
+    let doc = parse(std.bytes.of_str(json).view_of(), Limits.default())?
+    let k: Error.Kind = try { let _ = accessor_scalar_f32(doc, bin.view_of(), 0, Limits.default())?; .InvalidValue } catch { e => e.kind }
+    assert k == .InvalidValue
+}

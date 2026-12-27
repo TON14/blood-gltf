@@ -1,0 +1,338 @@
+namespace gltf
+
+// Integration tests against all 24 official Khronos glTF-Sample-Assets fixtures in testdata/.
+
+fn check_glb_roundtrip(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read(path)?
+    let g1 = parse_glb(raw.view_of(), limits)?
+    let encoded = encode_glb(g1.json.view_of(), g1.bin.view_of(), limits)?
+    let g2 = parse_glb(encoded.view_of(), limits)?
+    assert g1.version == g2.version
+    assert g1.json.len() == g2.json.len()
+    for i in 0..g1.json.len() {
+        assert g1.json[i] == g2.json[i]
+    }
+    assert g1.bin.len() == g2.bin.len()
+    for i in 0..g1.bin.len() {
+        assert g1.bin[i] == g2.bin[i]
+    }
+}
+
+test "khronos: Box.glb & BoxInterleaved.glb produce identical geometry" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+    let box_raw = std.sys.Fs.read("testdata/Box.glb")?
+    let box_i_raw = std.sys.Fs.read("testdata/BoxInterleaved.glb")?
+
+    let (d1, b1) = parse_glb_document(box_raw.view_of(), limits)?
+    let (d2, b2) = parse_glb_document(box_i_raw.view_of(), limits)?
+
+    assert d1.meshes.len() == 1 && d2.meshes.len() == 1
+    let p1 = d1.meshes[0].primitives[0]
+    let p2 = d2.meshes[0].primitives[0]
+
+    let .Some(pos1_idx) = primitive_attribute(p1, "POSITION") else { assert false; return }
+    let .Some(pos2_idx) = primitive_attribute(p2, "POSITION") else { assert false; return }
+    let pos1 = accessor_vec3(d1, b1.view_of(), pos1_idx, limits)?
+    let pos2 = accessor_vec3(d2, b2.view_of(), pos2_idx, limits)?
+    assert pos1.len() == 24 && pos2.len() == 24
+    for i in 0..pos1.len() {
+        assert pos1[i][0] == pos2[i][0]
+        assert pos1[i][1] == pos2[i][1]
+        assert pos1[i][2] == pos2[i][2]
+    }
+
+    let .Some(i1_idx) = p1.indices else { assert false; return }
+    let .Some(i2_idx) = p2.indices else { assert false; return }
+    let idx1 = accessor_indices(d1, b1.view_of(), i1_idx, limits)?
+    let idx2 = accessor_indices(d2, b2.view_of(), i2_idx, limits)?
+    assert idx1.len() == 36 && idx2.len() == 36
+    for i in 0..idx1.len() {
+        assert idx1[i] == idx2[i]
+    }
+
+    let w1 = world_matrices(d1)?
+    assert w1.len() == d1.nodes.len()
+    check_glb_roundtrip("testdata/Box.glb")?
+    check_glb_roundtrip("testdata/BoxInterleaved.glb")?
+    }
+}
+
+test "khronos: BoxTextured.glb extracts embedded PNG texture" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read("testdata/BoxTextured.glb")?
+    let (doc, bin) = parse_glb_document(raw.view_of(), limits)?
+    assert doc.textures.len() == 1
+    assert doc.images.len() == 1
+    assert doc.samplers.len() == 1
+    assert doc.materials[0].pbr.base_color_texture is .Some(_)
+
+    let (mime, img_bytes) = resolve_image(doc, bin.view_of(), 0, limits)?
+    assert mime is .Some("image/png")
+    // Verify PNG magic signature: 89 50 4E 47
+    assert img_bytes.len() > 8
+    assert img_bytes[0] == 0x89u8 && img_bytes[1] == 0x50u8 && img_bytes[2] == 0x4Eu8 && img_bytes[3] == 0x47u8
+    check_glb_roundtrip("testdata/BoxTextured.glb")?
+    }
+}
+
+test "khronos: BoxVertexColors.glb parses and reads COLOR_0" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read("testdata/BoxVertexColors.glb")?
+    let (doc, bin) = parse_glb_document(raw.view_of(), limits)?
+    assert doc.meshes.len() == 1
+    let p = doc.meshes[0].primitives[0]
+    let .Some(c_idx) = primitive_attribute(p, "COLOR_0") else { assert false; return }
+    let colors = accessor_vec3(doc, bin.view_of(), c_idx, limits)?
+    assert colors.len() > 0
+    check_glb_roundtrip("testdata/BoxVertexColors.glb")?
+    }
+}
+
+test "khronos: Duck.glb loads full mesh, camera, PNG, and world matrices" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read("testdata/Duck.glb")?
+    let (doc, bin) = parse_glb_document(raw.view_of(), limits)?
+    assert doc.meshes.len() == 1
+    assert doc.images.len() == 1
+    assert doc.textures.len() == 1
+    assert doc.materials.len() == 1
+    let p = doc.meshes[0].primitives[0]
+    let .Some(pos_idx) = primitive_attribute(p, "POSITION") else { assert false; return }
+    let .Some(nrm_idx) = primitive_attribute(p, "NORMAL") else { assert false; return }
+    let .Some(uv_idx) = primitive_attribute(p, "TEXCOORD_0") else { assert false; return }
+    let .Some(ind_idx) = p.indices else { assert false; return }
+
+    let pos = accessor_vec3(doc, bin.view_of(), pos_idx, limits)?
+    let nrm = accessor_vec3(doc, bin.view_of(), nrm_idx, limits)?
+    let uvs = accessor_vec2(doc, bin.view_of(), uv_idx, limits)?
+    let idx = accessor_indices(doc, bin.view_of(), ind_idx, limits)?
+    assert pos.len() == 2399
+    assert nrm.len() == 2399
+    assert uvs.len() == 2399
+    assert idx.len() == 12636
+
+    // Every index must reference a valid vertex
+    for i in 0..idx.len() {
+        assert idx[i].to_u64() < pos.len()
+    }
+
+    let (mime, img_bytes) = resolve_image(doc, bin.view_of(), 0, limits)?
+    assert mime is .Some("image/png")
+    assert img_bytes.len() > 1000
+    assert world_matrices(doc)?.len() == doc.nodes.len()
+    check_glb_roundtrip("testdata/Duck.glb")?
+    }
+}
+
+test "khronos: RiggedSimple.glb parses skins, inverseBindMatrices, joints, and animations" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read("testdata/RiggedSimple.glb")?
+    let (doc, bin) = parse_glb_document(raw.view_of(), limits)?
+    assert doc.skins.len() == 1
+    assert doc.animations.len() == 1
+    assert doc.skins[0].joints.len() == 2
+    let .Some(ibm_idx) = doc.skins[0].inverse_bind_matrices else { assert false; return }
+    let ibms = accessor_mat4(doc, bin.view_of(), ibm_idx, limits)?
+    assert ibms.len() == 2
+
+    let p = doc.meshes[0].primitives[0]
+    let .Some(j_idx) = primitive_attribute(p, "JOINTS_0") else { assert false; return }
+    let .Some(w_idx) = primitive_attribute(p, "WEIGHTS_0") else { assert false; return }
+    let joints = accessor_joints(doc, bin.view_of(), j_idx, limits)?
+    let weights = accessor_vec4(doc, bin.view_of(), w_idx, limits)?
+    assert joints.len() == weights.len() && joints.len() > 0
+
+    let anim = doc.animations[0]
+    assert anim.samplers.len() > 0 && anim.channels.len() > 0
+    let times = accessor_scalar_f32(doc, bin.view_of(), anim.samplers[0].input, limits)?
+    assert times.len() > 1
+    assert world_matrices(doc)?.len() == doc.nodes.len()
+    check_glb_roundtrip("testdata/RiggedSimple.glb")?
+    }
+}
+
+test "khronos: AlphaBlendModeTest.glb (2.9 MB) parses all materials and alpha modes" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read("testdata/AlphaBlendModeTest.glb")?
+    let (doc, bin) = parse_glb_document(raw.view_of(), limits)?
+    let saw_opaque = false
+    let saw_mask = false
+    let saw_blend = false
+    for i in 0..doc.materials.len() {
+        match doc.materials[i].alpha_mode {
+            .Opaque => saw_opaque = true,
+            .Mask => saw_mask = true,
+            .Blend => saw_blend = true,
+        }
+    }
+    assert saw_opaque && saw_mask && saw_blend
+    assert doc.images.len() > 0
+    let (_, img_bytes) = resolve_image(doc, bin.view_of(), 0, limits)?
+    assert img_bytes.len() > 0
+    assert world_matrices(doc)?.len() == doc.nodes.len()
+    }
+}
+
+test "khronos: embedded data-URI glTF files (Triangle, Cameras, AnimatedTriangle, Sparse)" {
+    provide { std.sys.SystemFs } {
+    let limits = Limits.default()
+
+    let tri_raw = std.sys.Fs.read("testdata/Triangle.gltf")?
+    let tri_doc = parse(tri_raw.view_of(), limits)?
+    let tri_bin = resolve_buffer(tri_doc, [], 0, limits)?
+    assert accessor_vec3(tri_doc, tri_bin.view_of(), 1, limits)?.len() == 3
+    assert accessor_indices(tri_doc, tri_bin.view_of(), 0, limits)?.len() == 3
+
+    let tri_no_idx_raw = std.sys.Fs.read("testdata/TriangleWithoutIndices.gltf")?
+    let tri_no_idx_doc = parse(tri_no_idx_raw.view_of(), limits)?
+    let tri_no_idx_bin = resolve_buffer(tri_no_idx_doc, [], 0, limits)?
+    assert tri_no_idx_doc.meshes[0].primitives[0].indices is .None
+    assert accessor_vec3(tri_no_idx_doc, tri_no_idx_bin.view_of(), 0, limits)?.len() == 3
+
+    let cam_raw = std.sys.Fs.read("testdata/Cameras.gltf")?
+    let cam_doc = parse(cam_raw.view_of(), limits)?
+    assert cam_doc.cameras.len() == 2
+    assert cam_doc.cameras[0].kind is .Perspective { .. }
+    assert cam_doc.cameras[1].kind is .Orthographic { .. }
+    assert world_matrices(cam_doc)?.len() == cam_doc.nodes.len()
+
+    let anim_raw = std.sys.Fs.read("testdata/AnimatedTriangle.gltf")?
+    let anim_doc = parse(anim_raw.view_of(), limits)?
+    let anim_bufs = resolve_all_buffers(anim_doc, [], limits)?
+    assert anim_bufs.len() == 2
+    assert anim_doc.animations.len() == 1
+    let keys = accessor_scalar_f32_in(anim_doc, anim_bufs.view_of(), anim_doc.animations[0].samplers[0].input, limits)?
+    let rots = accessor_vec4_in(anim_doc, anim_bufs.view_of(), anim_doc.animations[0].samplers[0].output, limits)?
+    assert keys.len() == 5
+    assert rots.len() == 5
+
+    // Verify sparse accessor overrides vertices 8, 10, 12 to exact Khronos values!
+    let sp_raw = std.sys.Fs.read("testdata/SimpleSparseAccessor.gltf")?
+    let sp_doc = parse(sp_raw.view_of(), limits)?
+    let sp_bin = resolve_buffer(sp_doc, [], 0, limits)?
+    let verts = accessor_vec3(sp_doc, sp_bin.view_of(), 1, limits)?
+    assert verts.len() == 14
+    assert verts[0][0] == 0.0 && verts[0][1] == 0.0 && verts[0][2] == 0.0
+    assert verts[8][0] == 1.0 && verts[8][1] == 2.0 && verts[8][2] == 0.0
+    assert verts[10][0] == 3.0 && verts[10][1] == 3.0 && verts[10][2] == 0.0
+    assert verts[12][0] == 5.0 && verts[12][1] == 4.0 && verts[12][2] == 0.0
+    }
+}
+
+fn verify_full_glb_semantic_roundtrip(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let limits = Limits.default()
+    let raw = std.sys.Fs.read(path)?
+    let (doc1, bin1) = parse_glb_document(raw.view_of(), limits)?
+    let bufs1 = resolve_all_buffers(doc1, bin1.view_of(), limits)?
+    for m in 0..doc1.meshes.len() {
+        validate_mesh_indices(doc1, bufs1.view_of(), m, limits)?
+    }
+    let _ = world_matrices(doc1)?
+    let encoded = encode_document_glb(doc1, bin1.view_of(), limits)?
+    let (doc2, bin2) = parse_glb_document(encoded.view_of(), limits)?
+    assert doc2.scenes.len() == doc1.scenes.len()
+    assert doc2.nodes.len() == doc1.nodes.len()
+    assert doc2.meshes.len() == doc1.meshes.len()
+    assert doc2.accessors.len() == doc1.accessors.len()
+    assert doc2.buffer_views.len() == doc1.buffer_views.len()
+    assert doc2.buffers.len() == doc1.buffers.len()
+    assert doc2.materials.len() == doc1.materials.len()
+    assert doc2.samplers.len() == doc1.samplers.len()
+    assert doc2.images.len() == doc1.images.len()
+    assert doc2.textures.len() == doc1.textures.len()
+    assert doc2.cameras.len() == doc1.cameras.len()
+    assert doc2.skins.len() == doc1.skins.len()
+    assert doc2.animations.len() == doc1.animations.len()
+    assert doc2.scene == doc1.scene
+    assert bin2.len() >= bin1.len()
+    let bufs2 = resolve_all_buffers(doc2, bin2.view_of(), limits)?
+    for m in 0..doc1.meshes.len() {
+        let b1 = mesh_bounds(doc1, bufs1.view_of(), m, limits)?
+        let b2 = mesh_bounds(doc2, bufs2.view_of(), m, limits)?
+        assert (b1 is .Some(_)) == (b2 is .Some(_))
+        if b1 is .Some((lo1, hi1)) {
+            if b2 is .Some((lo2, hi2)) {
+                for axis in 0..3u64 {
+                    assert lo1[axis] == lo2[axis]
+                    assert hi1[axis] == hi2[axis]
+                }
+            }
+        }
+    }
+}
+
+test "khronos: full semantic round-trip across ALL 17 real GLB fixtures" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = [
+            "testdata/Box.glb",
+            "testdata/BoxInterleaved.glb",
+            "testdata/BoxTextured.glb",
+            "testdata/BoxVertexColors.glb",
+            "testdata/BoxAnimated.glb",
+            "testdata/AnimatedMorphCube.glb",
+            "testdata/Duck.glb",
+            "testdata/RiggedSimple.glb",
+            "testdata/CesiumMilkTruck.glb",
+            "testdata/CesiumMan.glb",
+            "testdata/InterpolationTest.glb",
+            "testdata/VertexColorTest.glb",
+            "testdata/MultiUVTest.glb",
+            "testdata/NegativeScaleTest.glb",
+            "testdata/OrientationTest.glb",
+            "testdata/TextureCoordinateTest.glb",
+            "testdata/AlphaBlendModeTest.glb",
+        ]
+        for i in 0..files.len() {
+            verify_full_glb_semantic_roundtrip(files[i])?
+        }
+    }
+}
+
+test "khronos: morph targets, skin matrices, mesh bounds, and 4-buffer SimpleSkin.gltf" {
+    provide { std.sys.SystemFs } {
+        let limits = Limits.default()
+
+        // AnimatedMorphCube.glb: morph targets + weights animation
+        let mc_raw = std.sys.Fs.read("testdata/AnimatedMorphCube.glb")?
+        let (mc_doc, mc_bin) = parse_glb_document(mc_raw.view_of(), limits)?
+        assert mc_doc.meshes[0].primitives[0].targets.len() == 2
+        assert mc_doc.animations.len() == 1
+        assert mc_doc.animations[0].channels[0].target_path == .Weights
+        let mc_bufs = resolve_all_buffers(mc_doc, mc_bin.view_of(), limits)?
+        assert mesh_bounds(mc_doc, mc_bufs.view_of(), 0, limits)? is .Some(_)
+
+        // CesiumMan.glb: real animated rigged character + skin_matrices!
+        let cm_raw = std.sys.Fs.read("testdata/CesiumMan.glb")?
+        let (cm_doc, cm_bin) = parse_glb_document(cm_raw.view_of(), limits)?
+        assert cm_doc.skins.len() == 1
+        assert cm_doc.skins[0].joints.len() >= 19
+        let cm_bufs = resolve_all_buffers(cm_doc, cm_bin.view_of(), limits)?
+        let cm_worlds = world_matrices(cm_doc)?
+        let cm_skin_mats = skin_matrices(cm_doc, cm_worlds.view_of(), cm_bufs.view_of(), 0, limits)?
+        assert cm_skin_mats.len() == cm_doc.skins[0].joints.len()
+
+        // SimpleMorph.gltf: 2 embedded buffers + morph targets
+        let sm_raw = std.sys.Fs.read("testdata/SimpleMorph.gltf")?
+        let sm_doc = parse(sm_raw.view_of(), limits)?
+        let sm_bufs = resolve_all_buffers(sm_doc, [], limits)?
+        assert sm_bufs.len() == 2
+        assert sm_doc.meshes[0].primitives[0].targets.len() == 2
+
+        // SimpleSkin.gltf: 4 embedded buffers + skin + animation!
+        let ss_raw = std.sys.Fs.read("testdata/SimpleSkin.gltf")?
+        let ss_doc = parse(ss_raw.view_of(), limits)?
+        let ss_bufs = resolve_all_buffers(ss_doc, [], limits)?
+        assert ss_bufs.len() == 4
+        assert ss_doc.skins.len() == 1
+        assert ss_doc.animations.len() == 1
+        let ss_worlds = world_matrices(ss_doc)?
+        assert skin_matrices(ss_doc, ss_worlds.view_of(), ss_bufs.view_of(), 0, limits)?.len() == ss_doc.skins[0].joints.len()
+    }
+}

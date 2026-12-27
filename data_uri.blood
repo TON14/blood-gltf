@@ -1,0 +1,152 @@
+namespace gltf
+
+fn eq_ascii_ci(bytes: [u8], want_lower: str) -> bool {
+    let wb = std.bytes.of_str(want_lower)
+    if bytes.len() != wb.len() { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != wb[i] { return false }
+    }
+    true
+}
+
+fn max_base64_len(max_decoded: u64) -> u64 {
+    if max_decoded == 0 { return 0 }
+    // ceil(max_decoded / 3) * 4, overflow-safe
+    let q = max_decoded / 3
+    let r = max_decoded % 3
+    let groups = if r == 0 { q } else { q + 1 }
+    if groups > std.u64.MAX / 4 {
+        std.u64.MAX
+    } else {
+        groups * 4
+    }
+}
+
+// Strict RFC 2397 data: URI decoding reusing std.enc.base64_decode_vec.
+// Accepts ASCII case-insensitive "data:" scheme and ";base64" indicator.
+pub fn decode_data_uri(uri: str, limits: Limits) -> (str, Vec<u8>) fails { Error } {
+    let ub = std.bytes.of_str(uri)
+    if ub.len() < 5 || !eq_ascii_ci(ub[0..5], "data:") {
+        fail Error.new(.InvalidValue, "uri is not a data: URI", 0)
+    }
+    let comma_at = uri.find(",") catch {
+        std.NotFound { .. } => fail Error.new(.InvalidValue, "data: URI missing comma separator", 0),
+    }
+    let header_bytes = ub[5..comma_at]
+    if header_bytes.len() < 7 || !eq_ascii_ci(header_bytes[(header_bytes.len() - 7)..header_bytes.len()], ";base64") {
+        fail Error.new(.InvalidBase64, "only base64 data: URIs are supported", 5)
+    }
+    let mime = uri[5..(comma_at - 7)].clone()
+    let payload_bytes = ub[(comma_at + 1)..ub.len()]
+    let max_b64 = max_base64_len(limits.max_bin_bytes)
+    if payload_bytes.len() > max_b64 {
+        fail Error.new(.LimitExceeded, "data: URI payload exceeds limit", comma_at + 1)
+    }
+    let decoded = std.enc.base64_decode_vec(payload_bytes, .Standard) catch {
+        std.Malformed { at } => fail Error.new(.InvalidBase64, "invalid base64 payload in data: URI", comma_at + 1 + at),
+    }
+    if decoded.len() > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "decoded data: URI exceeds max_bin_bytes", comma_at + 1)
+    }
+    (mime, decoded)
+}
+
+// Resolve a buffer by index from either the embedded GLB BIN chunk (buffer 0)
+// or an inline base64 data: URI. External file URIs fail cleanly (caps: []).
+pub fn resolve_buffer(doc: Document, glb_bin: [u8], buffer_index: u64, limits: Limits) -> Vec<u8> fails { Error } {
+    if buffer_index >= doc.buffers.len() {
+        fail Error.new(.OutOfBounds, "buffer index out of bounds", buffer_index)
+    }
+    let buf = doc.buffers[buffer_index]
+    if buf.uri is .Some(uri) {
+        let (_, decoded) = decode_data_uri(uri, limits)?
+        if decoded.len() < buf.byte_length {
+            fail Error.new(.Truncated, "decoded buffer URI shorter than buffer.byteLength", buffer_index)
+        }
+        return decoded
+    }
+    if buffer_index != 0 {
+        fail Error.new(.MissingField, "non-zero buffer without URI is not supported", buffer_index)
+    }
+    if buf.byte_length > limits.max_bin_bytes || glb_bin.len() > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "GLB BIN buffer exceeds max_bin_bytes", buffer_index)
+    }
+    if glb_bin.len() < buf.byte_length {
+        fail Error.new(.Truncated, "GLB BIN chunk shorter than buffer[0].byteLength", buffer_index)
+    }
+    copy_bytes_vec(glb_bin[0..buf.byte_length])
+}
+
+// Resolve every buffer declared in the document (GLB buffer 0 + any data: URI buffers).
+pub fn resolve_all_buffers(doc: Document, glb_bin: [u8], limits: Limits) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(doc.buffers.len())
+    for i in 0..doc.buffers.len() {
+        out.push(resolve_buffer(doc, glb_bin, i, limits)?)
+    }
+    out
+}
+
+// Resolve an image by index from either a bufferView in buffer 0 or a data: URI.
+// Rejects unvalidated images specifying both uri and bufferView.
+pub fn resolve_image(doc: Document, bin: [u8], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) fails { Error } {
+    if image_index >= doc.images.len() {
+        fail Error.new(.OutOfBounds, "image index out of bounds", image_index)
+    }
+    let img = doc.images[image_index]
+    if img.buffer_view is .Some(bv_idx) {
+        if img.uri is .Some(_) {
+            fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
+        }
+        let view = buffer_view_bytes(doc, bin, bv_idx)?
+        if view.len() > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
+        }
+        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
+        return (mime, copy_bytes_vec(view))
+    }
+    if img.uri is .Some(uri) {
+        let (mime, decoded) = decode_data_uri(uri, limits)?
+        let out_mime: Option<str> = if img.mime_type is .Some(m) {
+            .Some(m.clone())
+        } else if mime.len() > 0 {
+            .Some(mime)
+        } else {
+            .None
+        }
+        return (out_mime, decoded)
+    }
+    fail Error.new(.MissingField, "image has neither bufferView nor data: URI", image_index)
+}
+
+// Resolve an image by index across multiple resolved buffers (multi-buffer .gltf).
+pub fn resolve_image_in(doc: Document, buffers: [Vec<u8>], image_index: u64, limits: Limits) -> (Option<str>, Vec<u8>) fails { Error } {
+    if image_index >= doc.images.len() {
+        fail Error.new(.OutOfBounds, "image index out of bounds", image_index)
+    }
+    let img = doc.images[image_index]
+    if img.buffer_view is .Some(bv_idx) {
+        if img.uri is .Some(_) {
+            fail Error.new(.InvalidValue, "image cannot specify both uri and bufferView", image_index)
+        }
+        let view = buffer_view_bytes_in(doc, buffers, bv_idx)?
+        if view.len() > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "image bufferView exceeds max_bin_bytes", bv_idx)
+        }
+        let mime: Option<str> = if img.mime_type is .Some(m) { .Some(m.clone()) } else { .None }
+        return (mime, copy_bytes_vec(view))
+    }
+    if img.uri is .Some(uri) {
+        let (mime, decoded) = decode_data_uri(uri, limits)?
+        let out_mime: Option<str> = if img.mime_type is .Some(m) {
+            .Some(m.clone())
+        } else if mime.len() > 0 {
+            .Some(mime)
+        } else {
+            .None
+        }
+        return (out_mime, decoded)
+    }
+    fail Error.new(.MissingField, "image has neither bufferView nor data: URI", image_index)
+}

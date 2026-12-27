@@ -1,0 +1,11 @@
+namespace gltf
+
+// Pure-Blood glTF 2.0 / GLB parser, validator, typed accessor reader,
+// data: URI resolver, scene world-matrix evaluator, and GLB encoder.
+// Zero library capabilities (caps: []), zero FFI, zero unsafe.
+
+pub fn parse_glb_document(bytes: [u8], limits: Limits) -> (Document, Vec<u8>) fails { Error } {
+    let glb = parse_glb(bytes, limits)?
+    let doc = from_glb(glb, limits)?
+    (doc, move glb.bin)
+}

@@ -1,0 +1,190 @@
+namespace gltf
+
+// GLB 2.0 binary container constants (little-endian)
+pub const GLB_MAGIC: u32 = 0x46546C67       // "glTF"
+pub const GLB_VERSION: u32 = 2
+pub const GLB_HEADER_SIZE: u64 = 12
+pub const GLB_CHUNK_HEADER_SIZE: u64 = 8
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F534A  // "JSON"
+pub const GLB_CHUNK_BIN: u32 = 0x004E4942   // "BIN\0"
+
+pub fn parse_glb(bytes: [u8], limits: Limits) -> Glb fails { Error } {
+    if bytes.len() > limits.max_file_bytes {
+        fail Error.new(.LimitExceeded, "glb file exceeds max_file_bytes", 0)
+    }
+    if bytes.len() < GLB_HEADER_SIZE {
+        fail Error.new(.Truncated, "glb header shorter than 12 bytes", 0)
+    }
+
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(magic) = reader.u32_le() else {
+        fail Error.new(.Truncated, "missing glb magic", 0)
+    }
+    if magic != GLB_MAGIC {
+        fail Error.new(.InvalidMagic, "expected glTF magic header", 0)
+    }
+
+    let .Some(version) = reader.u32_le() else {
+        fail Error.new(.Truncated, "missing glb version", 4)
+    }
+    if version != GLB_VERSION {
+        fail Error.new(.UnsupportedVersion, "only glb version 2 is supported", 4)
+    }
+
+    let .Some(total_len_u32) = reader.u32_le() else {
+        fail Error.new(.Truncated, "missing glb total length", 8)
+    }
+    let total_len = total_len_u32.to_u64()
+    if total_len != bytes.len() {
+        fail Error.new(.LengthMismatch, "glb header length does not match input size", 8)
+    }
+
+    // First chunk must be non-empty, 4-byte aligned JSON
+    let json_hdr_offset = reader.pos()
+    let .Some(json_len_u32) = reader.u32_le() else {
+        fail Error.new(.Truncated, "missing glb json chunk header", json_hdr_offset)
+    }
+    let .Some(json_type) = reader.u32_le() else {
+        fail Error.new(.Truncated, "missing glb json chunk type", json_hdr_offset + 4)
+    }
+    if json_type != GLB_CHUNK_JSON {
+        fail Error.new(.InvalidChunk, "first glb chunk must be JSON", json_hdr_offset + 4)
+    }
+    let json_len = json_len_u32.to_u64()
+    if json_len == 0 {
+        fail Error.new(.InvalidChunk, "glb json chunk cannot be empty", json_hdr_offset)
+    }
+    if (json_len % 4) != 0 {
+        fail Error.new(.InvalidChunk, "glb json chunk length must be a multiple of 4", json_hdr_offset)
+    }
+    if json_len > limits.max_json_bytes {
+        fail Error.new(.LimitExceeded, "glb json chunk exceeds max_json_bytes", json_hdr_offset)
+    }
+    if json_len > reader.remaining() {
+        fail Error.new(.Truncated, "glb json chunk extends past end of file", json_hdr_offset)
+    }
+    let .Some(json_slice) = reader.take(json_len) else {
+        fail Error.new(.Truncated, "cannot read glb json chunk", json_hdr_offset)
+    }
+    std.bytes.validate_utf8(json_slice) catch {
+        std.Malformed { at } => {
+            fail Error.new(.InvalidUtf8, "glb json chunk is not valid UTF-8", GLB_HEADER_SIZE + GLB_CHUNK_HEADER_SIZE + at)
+        }
+    }
+
+    let json = copy_bytes_vec(json_slice)
+
+    let bin: Vec<u8> = []
+    if reader.remaining() > 0 {
+        let bin_hdr_offset = reader.pos()
+        if reader.remaining() < GLB_CHUNK_HEADER_SIZE {
+            fail Error.new(.Truncated, "trailing bytes shorter than glb chunk header", bin_hdr_offset)
+        }
+        let .Some(bin_len_u32) = reader.u32_le() else {
+            fail Error.new(.Truncated, "missing glb bin chunk length", bin_hdr_offset)
+        }
+        let .Some(bin_type) = reader.u32_le() else {
+            fail Error.new(.Truncated, "missing glb bin chunk type", bin_hdr_offset + 4)
+        }
+        if bin_type != GLB_CHUNK_BIN {
+            fail Error.new(.InvalidChunk, "second glb chunk must be BIN", bin_hdr_offset + 4)
+        }
+        let bin_len = bin_len_u32.to_u64()
+        if (bin_len % 4) != 0 {
+            fail Error.new(.InvalidChunk, "glb bin chunk length must be a multiple of 4", bin_hdr_offset)
+        }
+        if bin_len > limits.max_bin_bytes {
+            fail Error.new(.LimitExceeded, "glb bin chunk exceeds max_bin_bytes", bin_hdr_offset)
+        }
+        if bin_len > reader.remaining() {
+            fail Error.new(.Truncated, "glb bin chunk extends past end of file", bin_hdr_offset)
+        }
+        let .Some(bin_slice) = reader.take(bin_len) else {
+            fail Error.new(.Truncated, "cannot read glb bin chunk", bin_hdr_offset)
+        }
+        if reader.remaining() > 0 {
+            fail Error.new(.InvalidChunk, "unexpected trailing bytes after glb BIN chunk", reader.pos())
+        }
+        bin = copy_bytes_vec(bin_slice)
+    }
+
+    Glb { version, json, bin }
+}
+
+// Encode JSON + optional BIN payload into a spec-aligned GLB 2.0 byte vector.
+// Pads JSON chunk with ASCII spaces (0x20) and BIN chunk with zeros (0x00).
+// Checks post-padding chunk sizes against `limits` so round-trip parse_glb succeeds.
+pub fn encode_glb(json_bytes: [u8], bin_bytes: [u8], limits: Limits) -> Vec<u8> fails { Error } {
+    if json_bytes.len() == 0 {
+        fail Error.new(.InvalidValue, "glb json chunk cannot be empty", 0)
+    }
+    if json_bytes.len() > limits.max_json_bytes {
+        fail Error.new(.LimitExceeded, "glb json chunk exceeds max_json_bytes", 0)
+    }
+    if bin_bytes.len() > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "glb bin chunk exceeds max_bin_bytes", 0)
+    }
+    std.bytes.validate_utf8(json_bytes) catch {
+        std.Malformed { at } => {
+            fail Error.new(.InvalidUtf8, "glb json chunk is not valid UTF-8", at)
+        }
+    }
+
+    let json_pad = (4 - (json_bytes.len() % 4)) % 4
+    let .Some(json_chunk_len) = checked_add(json_bytes.len(), json_pad) else {
+        fail Error.new(.BufferOverflow, "glb json chunk length overflows u64", 0)
+    }
+    if json_chunk_len > limits.max_json_bytes {
+        fail Error.new(.LimitExceeded, "padded glb json chunk exceeds max_json_bytes", 0)
+    }
+    let has_bin = bin_bytes.len() > 0
+    let bin_pad = if has_bin { (4 - (bin_bytes.len() % 4)) % 4 } else { 0 }
+    let .Some(bin_chunk_len) = checked_add(bin_bytes.len(), bin_pad) else {
+        fail Error.new(.BufferOverflow, "glb bin chunk length overflows u64", 0)
+    }
+    if bin_chunk_len > limits.max_bin_bytes {
+        fail Error.new(.LimitExceeded, "padded glb bin chunk exceeds max_bin_bytes", 0)
+    }
+    let .Some(after_json) = checked_add(GLB_HEADER_SIZE + GLB_CHUNK_HEADER_SIZE, json_chunk_len) else {
+        fail Error.new(.BufferOverflow, "glb total length overflows u64", 0)
+    }
+    let total: u64 = if has_bin {
+        let .Some(after_hdr) = checked_add(after_json, GLB_CHUNK_HEADER_SIZE) else {
+            fail Error.new(.BufferOverflow, "glb total length overflows u64", 0)
+        }
+        let .Some(all) = checked_add(after_hdr, bin_chunk_len) else {
+            fail Error.new(.BufferOverflow, "glb total length overflows u64", 0)
+        }
+        all
+    } else {
+        after_json
+    }
+    if total > limits.max_file_bytes {
+        fail Error.new(.LimitExceeded, "encoded glb exceeds max_file_bytes", 0)
+    }
+    if total > std.u32.MAX.to_u64() {
+        fail Error.new(.LimitExceeded, "encoded glb exceeds 4 GiB GLB header limit", 0)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(GLB_MAGIC)
+    out.push_u32_le(GLB_VERSION)
+    out.push_u32_le(total.to_u32())
+
+    out.push_u32_le(json_chunk_len.to_u32())
+    out.push_u32_le(GLB_CHUNK_JSON)
+    out.push_bytes(json_bytes)
+    for _ in 0..json_pad {
+        out.push_byte(0x20u8)
+    }
+
+    if has_bin {
+        out.push_u32_le(bin_chunk_len.to_u32())
+        out.push_u32_le(GLB_CHUNK_BIN)
+        out.push_bytes(bin_bytes)
+        for _ in 0..bin_pad {
+            out.push_byte(0u8)
+        }
+    }
+    out.into_vec()
+}

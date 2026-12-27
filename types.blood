@@ -1,0 +1,436 @@
+namespace gltf
+
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidMagic
+    UnsupportedVersion
+    Truncated
+    LengthMismatch
+    InvalidChunk
+    InvalidUtf8
+    InvalidJson
+    InvalidBase64
+    MissingField
+    InvalidValue
+    OutOfBounds
+    BufferOverflow
+    NodeCycle
+    LimitExceeded
+    TypeMismatch
+    UnsupportedExtension
+}
+
+pub fn Error.new(kind: Error.Kind, move message: str, offset: u64) -> Error {
+    Error { kind, message, offset }
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_file_bytes: u64
+    pub max_json_bytes: u64
+    pub max_bin_bytes: u64
+    pub max_items: u64
+    pub max_indices: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_file_bytes: 268435456, // 256 MiB
+        max_json_bytes: 33554432,  // 32 MiB
+        max_bin_bytes: 268435456,  // 256 MiB
+        max_items: 100000,
+        max_indices: 10000000,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlphaMode {
+    Opaque
+    Mask
+    Blend
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComponentType {
+    Byte
+    UnsignedByte
+    Short
+    UnsignedShort
+    UnsignedInt
+    Float
+}
+
+pub fn ComponentType.from_u64(code: u64) -> Option<ComponentType> {
+    match code {
+        5120 => .Some(.Byte),
+        5121 => .Some(.UnsignedByte),
+        5122 => .Some(.Short),
+        5123 => .Some(.UnsignedShort),
+        5125 => .Some(.UnsignedInt),
+        5126 => .Some(.Float),
+        _ => .None,
+    }
+}
+
+pub fn ComponentType.byte_size(ct: ComponentType) -> u64 {
+    match ct {
+        .Byte => 1,
+        .UnsignedByte => 1,
+        .Short => 2,
+        .UnsignedShort => 2,
+        .UnsignedInt => 4,
+        .Float => 4,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccessorType {
+    Scalar
+    Vec2
+    Vec3
+    Vec4
+    Mat2
+    Mat3
+    Mat4
+}
+
+pub fn AccessorType.from_str(name: str) -> Option<AccessorType> {
+    match name {
+        "SCALAR" => .Some(.Scalar),
+        "VEC2" => .Some(.Vec2),
+        "VEC3" => .Some(.Vec3),
+        "VEC4" => .Some(.Vec4),
+        "MAT2" => .Some(.Mat2),
+        "MAT3" => .Some(.Mat3),
+        "MAT4" => .Some(.Mat4),
+        _ => .None,
+    }
+}
+
+pub fn AccessorType.component_count(t: AccessorType) -> u64 {
+    match t {
+        .Scalar => 1,
+        .Vec2 => 2,
+        .Vec3 => 3,
+        .Vec4 => 4,
+        .Mat2 => 4,
+        .Mat3 => 9,
+        .Mat4 => 16,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrimitiveMode {
+    Points
+    Lines
+    LineLoop
+    LineStrip
+    Triangles
+    TriangleStrip
+    TriangleFan
+}
+
+pub fn PrimitiveMode.from_u64(code: u64) -> Option<PrimitiveMode> {
+    match code {
+        0 => .Some(.Points),
+        1 => .Some(.Lines),
+        2 => .Some(.LineLoop),
+        3 => .Some(.LineStrip),
+        4 => .Some(.Triangles),
+        5 => .Some(.TriangleStrip),
+        6 => .Some(.TriangleFan),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimationInterpolation {
+    Linear
+    Step
+    CubicSpline
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimationPath {
+    Translation
+    Rotation
+    Scale
+    Weights
+}
+
+pub struct Asset {
+    pub version: str
+    pub generator: Option<str>
+    pub copyright: Option<str>
+    pub min_version: Option<str>
+}
+
+pub struct Buffer {
+    pub byte_length: u64
+    pub uri: Option<str>
+}
+
+@derive(Copy, Eq)
+pub struct BufferView {
+    pub buffer: u64
+    pub byte_offset: u64
+    pub byte_length: u64
+    pub byte_stride: Option<u64>
+    pub target: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub struct SparseIndices {
+    pub buffer_view: u64
+    pub byte_offset: u64
+    pub component_type: ComponentType
+}
+
+@derive(Copy, Eq)
+pub struct SparseValues {
+    pub buffer_view: u64
+    pub byte_offset: u64
+}
+
+@derive(Copy, Eq)
+pub struct Sparse {
+    pub count: u64
+    pub indices: SparseIndices
+    pub values: SparseValues
+}
+
+pub struct Accessor {
+    pub buffer_view: Option<u64>
+    pub byte_offset: u64
+    pub component_type: ComponentType
+    pub normalized: bool
+    pub count: u64
+    pub accessor_type: AccessorType
+    pub min: Vec<f64>
+    pub max: Vec<f64>
+    pub sparse: Option<Sparse>
+}
+
+@derive(Copy, Eq)
+pub struct TextureInfo {
+    pub index: u64
+    pub tex_coord: u64
+}
+
+@derive(Copy)
+pub struct NormalTextureInfo {
+    pub index: u64
+    pub tex_coord: u64
+    pub scale: f64
+}
+
+@derive(Copy)
+pub struct OcclusionTextureInfo {
+    pub index: u64
+    pub tex_coord: u64
+    pub strength: f64
+}
+
+pub struct PbrMetallicRoughness {
+    pub base_color_factor: [f64; 4]
+    pub base_color_texture: Option<TextureInfo>
+    pub metallic_factor: f64
+    pub roughness_factor: f64
+    pub metallic_roughness_texture: Option<TextureInfo>
+}
+
+pub fn PbrMetallicRoughness.default() -> PbrMetallicRoughness {
+    PbrMetallicRoughness {
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        base_color_texture: .None,
+        metallic_factor: 1.0,
+        roughness_factor: 1.0,
+        metallic_roughness_texture: .None,
+    }
+}
+
+pub struct Material {
+    pub name: Option<str>
+    pub pbr: PbrMetallicRoughness
+    pub normal_texture: Option<NormalTextureInfo>
+    pub occlusion_texture: Option<OcclusionTextureInfo>
+    pub emissive_texture: Option<TextureInfo>
+    pub emissive_factor: [f64; 3]
+    pub alpha_mode: AlphaMode
+    pub alpha_cutoff: f64
+    pub double_sided: bool
+}
+
+pub struct Sampler {
+    pub name: Option<str>
+    pub mag_filter: Option<u64>
+    pub min_filter: Option<u64>
+    pub wrap_s: u64
+    pub wrap_t: u64
+}
+
+pub struct Image {
+    pub name: Option<str>
+    pub uri: Option<str>
+    pub mime_type: Option<str>
+    pub buffer_view: Option<u64>
+}
+
+pub struct Texture {
+    pub name: Option<str>
+    pub sampler: Option<u64>
+    pub source: Option<u64>
+}
+
+@derive(Copy)
+pub enum CameraKind {
+    Perspective {
+        aspect_ratio: Option<f64>
+        yfov: f64
+        zfar: Option<f64>
+        znear: f64
+    }
+    Orthographic {
+        xmag: f64
+        ymag: f64
+        zfar: f64
+        znear: f64
+    }
+}
+
+pub struct Camera {
+    pub name: Option<str>
+    pub kind: CameraKind
+}
+
+pub struct Skin {
+    pub name: Option<str>
+    pub inverse_bind_matrices: Option<u64>
+    pub skeleton: Option<u64>
+    pub joints: Vec<u64>
+}
+
+@derive(Copy, Eq)
+pub struct AnimationSampler {
+    pub input: u64
+    pub output: u64
+    pub interpolation: AnimationInterpolation
+}
+
+@derive(Copy, Eq)
+pub struct AnimationChannel {
+    pub sampler: u64
+    pub target_node: Option<u64>
+    pub target_path: AnimationPath
+}
+
+pub struct Animation {
+    pub name: Option<str>
+    pub samplers: Vec<AnimationSampler>
+    pub channels: Vec<AnimationChannel>
+}
+
+pub struct Attribute {
+    pub semantic: str
+    pub accessor: u64
+}
+
+pub struct Primitive {
+    pub attributes: Vec<Attribute>
+    pub indices: Option<u64>
+    pub material: Option<u64>
+    pub mode: PrimitiveMode
+    pub targets: Vec<Vec<Attribute>>
+}
+
+pub struct Mesh {
+    pub name: Option<str>
+    pub primitives: Vec<Primitive>
+    pub weights: Vec<f64>
+}
+
+pub struct Node {
+    pub name: Option<str>
+    pub mesh: Option<u64>
+    pub camera: Option<u64>
+    pub skin: Option<u64>
+    pub children: Vec<u64>
+    pub translation: [f64; 3]
+    pub rotation: [f64; 4]
+    pub scale: [f64; 3]
+    pub matrix: Option<[f64; 16]>
+    pub weights: Vec<f64>
+}
+
+pub struct Scene {
+    pub name: Option<str>
+    pub nodes: Vec<u64>
+}
+
+pub struct Glb {
+    pub version: u32
+    pub json: Vec<u8>
+    pub bin: Vec<u8>
+}
+
+pub struct Document {
+    pub asset: Asset
+    pub scene: Option<u64>
+    pub scenes: Vec<Scene>
+    pub nodes: Vec<Node>
+    pub meshes: Vec<Mesh>
+    pub accessors: Vec<Accessor>
+    pub buffer_views: Vec<BufferView>
+    pub buffers: Vec<Buffer>
+    pub materials: Vec<Material>
+    pub samplers: Vec<Sampler>
+    pub images: Vec<Image>
+    pub textures: Vec<Texture>
+    pub cameras: Vec<Camera>
+    pub skins: Vec<Skin>
+    pub animations: Vec<Animation>
+    pub extensions_used: Vec<str>
+    pub extensions_required: Vec<str>
+}
+
+pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        .Some(0)
+    } else if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+pub fn is_finite_f64(x: f64) -> bool {
+    // NaN != NaN; infinity - infinity is NaN
+    x == x && (x - x) == 0.0
+}
+
+pub fn primitive_attribute(prim: Primitive, semantic: str) -> Option<u64> {
+    for i in 0..prim.attributes.len() {
+        if prim.attributes[i].semantic == semantic {
+            return .Some(prim.attributes[i].accessor)
+        }
+    }
+    .None
+}
+
+pub fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
