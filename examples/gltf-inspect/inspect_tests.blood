@@ -1,0 +1,74 @@
+namespace gltf_inspect
+
+test "inspect_path reads multi-file .gltf scene via MemFs and encodes JSON summary" {
+    provide { std.sys.MemFs } {
+        let w = std.bytes.Writer.new()
+        // 3 vertices (36 bytes): (0,0,0), (1,0,0), (0,1,0)
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(1.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(1.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        // 3 u16 indices (6 bytes)
+        w.push_u16_le(0u16)
+        w.push_u16_le(1u16)
+        w.push_u16_le(2u16)
+        let bin = w.into_vec()
+
+        std.sys.Fs.make_dir_all("scene")?
+        std.sys.Fs.write("scene/tri.bin", bin)?
+        let gltf_json = r#"{"asset":{"version":"2.0","generator":"memfs-test"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"uri":"tri.bin","byteLength":42}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962},{"buffer":0,"byteOffset":36,"byteLength":6,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}]}"#
+        std.sys.write_text("scene/tri.gltf", gltf_json)?
+
+        let summary = inspect_path("scene/tri.gltf")?
+        assert summary.asset_version == "2.0"
+        assert summary.generator == .Some("memfs-test")
+        assert summary.scenes == 1
+        assert summary.nodes == 1
+        assert summary.meshes == 1
+        assert summary.buffers == 1
+        assert summary.buffer_views == 2
+        assert summary.accessors == 2
+        assert summary.total_triangles == 1
+        assert summary.total_buffer_bytes == 42
+
+        let encoded = std.json.encode(summary)
+        let decoded = std.json.decode<InspectSummary>(encoded)?
+        assert decoded.total_triangles == 1
+        assert decoded.total_buffer_bytes == 42
+        assert decoded.asset_version == "2.0"
+    }
+}
+
+test "inspect_path reads self-contained .glb scene via MemFs" {
+    provide { std.sys.MemFs } {
+        let w = std.bytes.Writer.new()
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(1.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(1.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        let bin = w.into_vec()
+        let json = std.bytes.of_str(r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]}"#)
+        let glb = gltf.encode_glb(json.view_of(), bin.view_of(), gltf.Limits.default())?
+        std.sys.Fs.make_dir_all("model")?
+        std.sys.Fs.write("model/tri.glb", glb)?
+
+        let summary = inspect_path("model/tri.glb")?
+        assert summary.asset_version == "2.0"
+        assert summary.nodes == 1
+        assert summary.meshes == 1
+        assert summary.total_triangles == 1
+        assert summary.total_buffer_bytes == 36
+        assert summary.draco_primitives == 0
+        assert summary.meshopt_buffer_views == 0
+    }
+}

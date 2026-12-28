@@ -1,0 +1,10 @@
+Package {
+    name: "gltf_inspect"
+    version: "0.1.0"
+    entry: "gltf_inspect.main"
+    deps: [
+        Dep { name: "gltf" }
+    ]
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

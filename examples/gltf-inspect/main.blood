@@ -1,0 +1,155 @@
+namespace gltf_inspect
+
+// Standalone example demonstrating:
+// - @derive(std.Json) structured JSON summary output
+// - service ResourceLoader with a real filesystem provider (FsLoader) in main()
+//   and a std.sys.MemFs provider in tests (keeping package "gltf" strictly caps: [])
+// - Reading both single-file .glb and multi-file .gltf scenes cleanly.
+
+@derive(std.Json)
+pub struct InspectSummary {
+    pub asset_version: str
+    pub generator: Option<str>
+    pub scenes: u64
+    pub nodes: u64
+    pub meshes: u64
+    pub materials: u64
+    pub textures: u64
+    pub images: u64
+    pub accessors: u64
+    pub buffer_views: u64
+    pub buffers: u64
+    pub animations: u64
+    pub lights: u64
+    pub draco_primitives: u64
+    pub meshopt_buffer_views: u64
+    pub total_triangles: u64
+    pub total_buffer_bytes: u64
+    pub extensions_used: Vec<str>
+    pub extensions_required: Vec<str>
+}
+
+layer FsLoader(base: str): gltf.ResourceLoader needs { std.sys.Fs } {
+    fn load(uri: str) -> Vec<u8> fails { gltf.Error } {
+        let full = std.path.join(base, uri)
+        std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => fail gltf.Error.new(.ResourceNotFound, "failed to read resource: $full", 0),
+        }
+    }
+}
+
+priv fn parent_dir(path: str) -> str {
+    std.path.parent(path) catch { std.NotFound { .. } => "." }
+}
+
+priv fn is_glb(path: str) -> bool {
+    path.ends_with(".glb") || path.ends_with(".GLB")
+}
+
+priv fn count_triangles(doc: gltf.Document) -> (u64, u64) {
+    let tris: u64 = 0
+    let draco_prims: u64 = 0
+    for mi in 0..doc.meshes.len() {
+        let prims = doc.meshes[mi].primitives.view_of()
+        for pi in 0..prims.len() {
+            let p = prims[pi]
+            if p.draco is .Some(_) {
+                draco_prims += 1
+            }
+            if p.mode == .Triangles {
+                if p.indices is .Some(ia) && ia < doc.accessors.len() {
+                    tris += doc.accessors[ia].count / 3
+                } else if gltf.primitive_attribute(p, "POSITION") is .Some(pa) && pa < doc.accessors.len() {
+                    tris += doc.accessors[pa].count / 3
+                }
+            }
+        }
+    }
+    (tris, draco_prims)
+}
+
+pub fn inspect_path(path: str) -> InspectSummary needs { std.sys.Fs } fails { gltf.Error, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let limits = gltf.Limits.default()
+    let base = parent_dir(path)
+
+    let (doc, bufs) = if is_glb(path) {
+        let (d, bin_view) = gltf.parse_glb_document_view(raw.view_of(), limits)?
+        let resolved = provide { FsLoader(base) } {
+            gltf.resolve_all_buffers_with(d, bin_view, limits)?
+        }
+        (d, resolved)
+    } else {
+        let d = gltf.parse(raw.view_of(), limits)?
+        let resolved = provide { FsLoader(base) } {
+            gltf.resolve_all_buffers_with(d, [], limits)?
+        }
+        (d, resolved)
+    }
+
+    let total_buffer_bytes: u64 = 0
+    for i in 0..bufs.len() {
+        total_buffer_bytes += bufs[i].len()
+    }
+    let meshopt_bvs: u64 = 0
+    for i in 0..doc.buffer_views.len() {
+        if doc.buffer_views[i].meshopt is .Some(_) {
+            meshopt_bvs += 1
+        }
+    }
+    let (total_triangles, draco_primitives) = count_triangles(doc)
+    let ext_used: Vec<str> = []
+    for i in 0..doc.extensions_used.len() {
+        ext_used.push(doc.extensions_used[i].clone())
+    }
+    let ext_req: Vec<str> = []
+    for i in 0..doc.extensions_required.len() {
+        ext_req.push(doc.extensions_required[i].clone())
+    }
+    let gen: Option<str> = if doc.asset.generator is .Some(g) { .Some(g.clone()) } else { .None }
+
+    InspectSummary {
+        asset_version: doc.asset.version.clone(),
+        generator: gen,
+        scenes: doc.scenes.len(),
+        nodes: doc.nodes.len(),
+        meshes: doc.meshes.len(),
+        materials: doc.materials.len(),
+        textures: doc.textures.len(),
+        images: doc.images.len(),
+        accessors: doc.accessors.len(),
+        buffer_views: doc.buffer_views.len(),
+        buffers: doc.buffers.len(),
+        animations: doc.animations.len(),
+        lights: doc.lights.len(),
+        draco_primitives,
+        meshopt_buffer_views: meshopt_bvs,
+        total_triangles,
+        total_buffer_bytes,
+        extensions_used: ext_used,
+        extensions_required: ext_req,
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: gltf-inspect <scene.gltf|model.glb>")
+            return 2
+        }
+        let summary = inspect_path(args[0]) catch {
+            gltf.Error { kind, message, offset } => {
+                std.sys.Stdio.eprintln("error ($kind at $offset): $message")
+                return 1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read input file")
+                return 1
+            },
+        }
+        let json = std.json.encode(summary)
+        std.sys.Stdio.write_out("$json\n")?
+        0
+    }
+}
