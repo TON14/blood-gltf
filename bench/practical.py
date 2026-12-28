@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -370,7 +371,13 @@ def main() -> int:
         (app / "main.blood").write_text(APP_MAIN, encoding="utf-8")
         if (REPO_ROOT / "package.lock").is_file():
             shutil.copy2(REPO_ROOT / "package.lock", td / "package.lock")
-        (td / "workspace.blood").write_text('Workspace { members: ["gltf", "app"] }\n', encoding="utf-8")
+        pkg_p = td / "gltf" / "package.blood"
+        pkg_txt = pkg_p.read_text(encoding="utf-8")
+        m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', pkg_txt, re.M)
+        tc_line = f'    toolchain: "{m.group(1)}"\n' if m else ""
+        if m:
+            pkg_p.write_text(pkg_txt[:m.start()] + pkg_txt[m.end():], encoding="utf-8")
+        (td / "workspace.blood").write_text(f'Workspace {{\n    members: ["gltf", "app"]\n{tc_line}}}\n', encoding="utf-8")
         subprocess.run(["blood", "pkg", "fetch"], cwd=td, check=True, capture_output=True)
         out_bin = td / "practical_app"
         subprocess.run(["blood", "build", "--release", "-o", str(out_bin)], cwd=app, check=True)

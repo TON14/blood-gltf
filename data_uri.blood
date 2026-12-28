@@ -136,47 +136,12 @@ priv struct MoInterval {
     bv_idx: u64
 }
 
-priv fn interval_less(a: MoInterval, b: MoInterval) -> bool {
-    if a.buf != b.buf { return a.buf < b.buf }
-    if a.start != b.start { return a.start < b.start }
-    if a.end != b.end { return a.end < b.end }
-    // Order src (false) before dst (true) when start ties.
-    !a.is_dst && b.is_dst
-}
-
-priv fn sift_down_interval(mut xs: [MoInterval], root: u64, end: u64) {
-    let cur = root
-    while true {
-        let left = cur * 2 + 1
-        if left >= end { return }
-        let swap = cur
-        if interval_less(xs[swap], xs[left]) { swap = left }
-        let right = left + 1
-        if right < end && interval_less(xs[swap], xs[right]) { swap = right }
-        if swap == cur { return }
-        let tmp = xs[cur]
-        xs[cur] = xs[swap]
-        xs[swap] = tmp
-        cur = swap
-    }
-}
-
-priv fn sort_intervals(mut xs: [MoInterval]) {
-    let n = xs.len()
-    if n < 2 { return }
-    let i = n / 2
-    while i > 0 {
-        i -= 1
-        sift_down_interval(mut xs, i, n)
-    }
-    let end = n
-    while end > 1 {
-        end -= 1
-        let tmp = xs[0]
-        xs[0] = xs[end]
-        xs[end] = tmp
-        sift_down_interval(mut xs, 0, end)
-    }
+priv fn interval_cmp(a: MoInterval, b: MoInterval) -> std.Ordering {
+    if a.buf != b.buf { return if a.buf < b.buf { .Less } else { .Greater } }
+    if a.start != b.start { return if a.start < b.start { .Less } else { .Greater } }
+    if a.end != b.end { return if a.end < b.end { .Less } else { .Greater } }
+    // Order src (false) before dst (true) when start and end tie.
+    if a.is_dst == b.is_dst { .Equal } else if !a.is_dst { .Less } else { .Greater }
 }
 
 // Reject overlapping meshopt destination ranges and any destination range overlapping
@@ -201,7 +166,7 @@ priv fn check_meshopt_overlaps(doc: Document) fails { Error } {
         }
     }
     if ranges.len() < 2 { return }
-    sort_intervals(mut ranges.view_of_mut())
+    ranges.sort_by(interval_cmp)
     let has_dst = false
     let dst_buf: u64 = 0
     let dst_end: u64 = 0

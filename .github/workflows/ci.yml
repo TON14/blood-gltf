@@ -94,9 +94,15 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch
+          blood pkg fetch --frozen
           blood check
           blood lint
+          blood lint --dead \
+            --entry gltf.bench_parse_validate_glb_30k \
+            --entry gltf.bench_accessor_vec3_30k \
+            --entry gltf.bench_mesh_bounds_30k \
+            --entry gltf.bench_world_matrices_256 \
+            --entry gltf.bench_encode_document_64
           blood test
           blood test -k "property" --seeds 1000
 
@@ -144,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import pathlib, shutil, subprocess, tempfile
+          import pathlib, re, shutil, subprocess, tempfile
           repo = pathlib.Path.cwd()
           ignore = (".git", "examples", "bench", "conformance", "testdata", ".github", ".blood", ".blood*", "build", "target")
           with tempfile.TemporaryDirectory(prefix="gltf_inspect_ci_") as td_s:
@@ -152,8 +158,14 @@ jobs:
               shutil.copytree(repo, td / "gltf", ignore=shutil.ignore_patterns(*ignore))
               shutil.copytree(repo / "examples" / "gltf-inspect", td / "gltf_inspect")
               shutil.copy2(repo / "package.lock", td / "package.lock")
-              (td / "workspace.blood").write_text('Workspace { members: ["gltf", "gltf_inspect"] }\n')
-              subprocess.run(["blood", "pkg", "fetch"], cwd=td, check=True)
+              pkg_p = td / "gltf" / "package.blood"
+              pkg_txt = pkg_p.read_text(encoding="utf-8")
+              m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', pkg_txt, re.M)
+              ws_tc = f'    toolchain: "{m.group(1)}"\n' if m else ""
+              if m:
+                  pkg_p.write_text(pkg_txt[:m.start()] + pkg_txt[m.end():], encoding="utf-8")
+              (td / "workspace.blood").write_text(f'Workspace {{\n    members: ["gltf", "gltf_inspect"]\n{ws_tc}}}\n', encoding="utf-8")
+              subprocess.run(["blood", "pkg", "fetch", "--frozen"], cwd=td, check=True)
               subprocess.run(["blood", "check"], cwd=td / "gltf_inspect", check=True)
               subprocess.run(["blood", "lint"], cwd=td / "gltf_inspect", check=True)
               subprocess.run(["blood", "test", "inspect_tests.blood"], cwd=td / "gltf_inspect", check=True)

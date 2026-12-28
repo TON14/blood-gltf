@@ -4,6 +4,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -96,8 +97,16 @@ def stage_workspace(repo_root: str, work_dir: str, subdir_name: str, member_src:
         else:
             shutil.copy2(src_p, dst_p)
     shutil.copytree(member_src, member_dst)
+    pkg_p = os.path.join(gltf_dst, "package.blood")
+    with open(pkg_p, "r", encoding="utf-8") as f:
+        pkg_txt = f.read()
+    m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', pkg_txt, re.M)
+    tc_line = f'    toolchain: "{m.group(1)}"\n' if m else ""
+    if m:
+        with open(pkg_p, "w", encoding="utf-8") as f:
+            f.write(pkg_txt[:m.start()] + pkg_txt[m.end():])
     with open(os.path.join(build_root, "workspace.blood"), "w", encoding="utf-8") as f:
-        f.write(f'Workspace {{\n    members: ["gltf", "{member_name}"]\n}}\n')
+        f.write(f'Workspace {{\n    members: ["gltf", "{member_name}"]\n{tc_line}}}\n')
     lock_src = os.path.join(abs_repo, "package.lock")
     if not os.path.isfile(lock_src):
         print(f"ERROR: missing package.lock in {abs_repo}", file=sys.stderr)

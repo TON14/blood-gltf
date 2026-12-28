@@ -16,6 +16,7 @@ import gzip
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -151,12 +152,26 @@ def build_cgltf_bench(cgltf_dir: Path, out_bin: Path) -> None:
     )
 
 
+def write_staged_workspace(ws: Path, lib_dir: Path, member_name: str) -> None:
+    """Hoist root-only `toolchain:` from member `package.blood` into `workspace.blood`."""
+    pkg_p = lib_dir / "package.blood"
+    txt = pkg_p.read_text(encoding="utf-8")
+    m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', txt, re.M)
+    tc_line = f'    toolchain: "{m.group(1)}"\n' if m else ""
+    if m:
+        pkg_p.write_text(txt[:m.start()] + txt[m.end():], encoding="utf-8")
+    (ws / "workspace.blood").write_text(
+        f'Workspace {{\n    members: ["{lib_dir.name}", "{member_name}"]\n{tc_line}}}\n',
+        encoding="utf-8",
+    )
+
+
 def build_blood_bench_cli(ws: Path) -> Path:
     shutil.copytree(REPO_ROOT, ws / "gltf", ignore=shutil.ignore_patterns(*IGNORE_PATTERNS))
     shutil.copytree(SCRIPT_DIR / "blood_cli", ws / "app")
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
-    (ws / "workspace.blood").write_text('Workspace { members: ["gltf", "app"] }\n')
+    write_staged_workspace(ws, ws / "gltf", "app")
     subprocess.run(["blood", "pkg", "fetch"], cwd=ws, check=True)
     out_bin = ws / "gltf_bench_cli"
     subprocess.run(["blood", "build", "--release", "-o", str(out_bin)], cwd=ws / "app", check=True)
@@ -170,7 +185,7 @@ def build_wasm_bench(ws: Path) -> tuple[Path, dict]:
     shutil.copytree(SCRIPT_DIR / "wasm_bench", wasm_ws / "wasm_bench")
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", wasm_ws / "package.lock")
-    (wasm_ws / "workspace.blood").write_text('Workspace { members: ["gltf", "wasm_bench"] }\n')
+    write_staged_workspace(wasm_ws, wasm_ws / "gltf", "wasm_bench")
     subprocess.run(["blood", "pkg", "fetch"], cwd=wasm_ws, check=True)
     out_wasm = wasm_ws / "gltf_bench.wasm"
     subprocess.run(

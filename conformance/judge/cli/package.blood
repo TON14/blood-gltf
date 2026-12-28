@@ -4,4 +4,5 @@ Package {
     deps: [
         Dep { name: "gltf", source: .Path { path: "../gltf" } }
     ]
+    caps: [.Fs, .Env, .Stdio]
 }
