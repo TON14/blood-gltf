@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-gltf = { version = "1.4", default-features = false, features = ["names"] }
+gltf = { version = "1.4", default-features = false, features = ["names", "KHR_lights_punctual"] }

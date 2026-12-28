@@ -4,6 +4,16 @@ fn bench_sort(mut xs: Vec<u64>) {
     xs.sort()
 }
 
+// Measures full parse + validate + digest + Document drop inside one call scope,
+// matching cgltf_bench (cgltf_free inside timer) and rust_bench (drop inside run_once).
+fn run_once(bytes: [u8], limits: gltf.Limits) -> u64 fails { gltf.Error } {
+    let (doc, _bin) = gltf.parse_glb_document_view(bytes, limits)?
+    doc.nodes.len()
+        ^ (doc.meshes.len() << 12)
+        ^ (doc.accessors.len() << 24)
+        ^ (doc.materials.len() << 36)
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -23,22 +33,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
 
         let digest: u64 = 0
         for _w in 0..warmup {
-            let (doc, _bin) = gltf.parse_glb_document_view(bytes.view_of(), limits) catch { gltf.Error { .. } => return 1 }
-            digest = doc.nodes.len()
-                ^ (doc.meshes.len() << 12)
-                ^ (doc.accessors.len() << 24)
-                ^ (doc.materials.len() << 36)
+            digest = run_once(bytes.view_of(), limits) catch { gltf.Error { .. } => return 1 }
+            let _ = digest.black_box()
         }
         let times_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
         for _i in 0..iters {
             let t0 = std.perf.now_ns()
-            let (doc, _bin) = gltf.parse_glb_document_view(bytes.view_of(), limits) catch { gltf.Error { .. } => return 1 }
-            let t1 = std.perf.now_ns()
-            digest = doc.nodes.len()
-                ^ (doc.meshes.len() << 12)
-                ^ (doc.accessors.len() << 24)
-                ^ (doc.materials.len() << 36)
+            digest = run_once(bytes.view_of(), limits) catch { gltf.Error { .. } => return 1 }
             let _ = digest.black_box()
+            let t1 = std.perf.now_ns()
             times_ns.push(t1 - t0)
         }
         bench_sort(mut times_ns)

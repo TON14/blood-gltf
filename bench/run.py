@@ -39,12 +39,44 @@ BENCH_MODELS = [
     ("AlphaBlendModeTest.glb", "AlphaBlendModeTest/glTF-Binary/AlphaBlendModeTest.glb"),
     ("DamagedHelmet.glb", "DamagedHelmet/glTF-Binary/DamagedHelmet.glb"),
     ("BarramundiFish.glb", "BarramundiFish/glTF-Binary/BarramundiFish.glb"),
-    ("ABeautifulGame.glb", "ABeautifulGame/glTF-Binary-KTX-ETC1S-Draco/ABeautifulGame.glb"),
+    ("ABeautifulGame.glb", "ABeautifulGame/glTF-Binary/ABeautifulGame.glb"),
+    ("ABeautifulGame_draco_ktx.glb", "ABeautifulGame/glTF-Binary-KTX-ETC1S-Draco/ABeautifulGame.glb"),
     ("NodePerformanceTest.glb", "NodePerformanceTest/glTF-Binary/NodePerformanceTest.glb"),
 ]
 
 
+def glb_json_chunk_bytes(path: Path) -> int | None:
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(20)
+        if len(hdr) < 20 or hdr[:4] != b"glTF":
+            return None
+        import struct
+        return int(struct.unpack_from("<I", hdr, 12)[0])
+    except OSError:
+        return None
+
+
 def run_json(cmd: list[str], cwd: Path | None = None) -> dict:
+    # Prefer /usr/bin/time so every native target reports its true child peak RSS (KiB)
+    # rather than inheriting parent Python's fork() hiwater_rss (~19 MiB floor).
+    time_bin = shutil.which("time")
+    if time_bin and Path(time_bin).name == "time" and platform.system() == "Linux":
+        with tempfile.NamedTemporaryFile(prefix="blood_rss_", delete=False) as tf:
+            rss_path = Path(tf.name)
+        try:
+            wrapped = [time_bin, "-o", str(rss_path), "-f", "%M", *cmd]
+            p = subprocess.run(wrapped, cwd=cwd, capture_output=True, text=True, check=True)
+            data = json.loads(p.stdout.strip().splitlines()[-1])
+            rss_text = rss_path.read_text(encoding="utf-8").strip().splitlines()
+            if rss_text:
+                data["peak_rss_kb"] = int(rss_text[-1])
+            return data
+        finally:
+            try:
+                rss_path.unlink()
+            except OSError:
+                pass
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
     return json.loads(p.stdout.strip().splitlines()[-1])
 
@@ -221,12 +253,17 @@ def main() -> int:
                     raise
                 d_str = str(r["digest"])
                 digests[impl_name] = d_str
+                jbytes = glb_json_chunk_bytes(p)
+                med_ms = float(r["median_ms"])
+                json_mb_s = round((jbytes / (1024.0 * 1024.0)) / (med_ms / 1000.0), 2) if (jbytes and med_ms > 0) else None
                 results.append({
                     "case": name,
                     "impl": impl_name,
-                    "median_ms": round(r["median_ms"], 4),
+                    "median_ms": round(med_ms, 4),
                     "p95_ms": round(r["p95_ms"], 4),
                     "throughput_mb_s": round(r["throughput_mb_s"], 2),
+                    "json_bytes": jbytes,
+                    "json_mb_s": json_mb_s,
                     "peak_rss_kb": r.get("peak_rss_kb"),
                     "in_bytes": r["in_bytes"],
                     "digest": d_str,
@@ -251,11 +288,13 @@ def main() -> int:
         lines = [
             "### blood-gltf Warm In-Process Parse + Validate Benchmark (`blood-bench-v1`)",
             "",
-            "| Model | Impl | Median (ms) | p95 (ms) | Throughput (MB/s) | Digest |",
-            "|---|---|---:|---:|---:|---|",
+            "| Model | Impl | Median (ms) | p95 (ms) | JSON (MB/s) | Total GLB (MB/s, view) | Peak RSS (KiB) | Digest |",
+            "|---|---|---:|---:|---:|---:|---:|---|",
         ]
         for row in results:
-            lines.append(f"| `{row['case']}` | `{row['impl']}` | {row['median_ms']:.3f} | {row['p95_ms']:.3f} | {row['throughput_mb_s']:.1f} | `{row['digest']}` |")
+            rss = row["peak_rss_kb"] if row["peak_rss_kb"] is not None else "—"
+            jmbs = f"{row['json_mb_s']:.1f}" if row["json_mb_s"] is not None else "—"
+            lines.append(f"| `{row['case']}` | `{row['impl']}` | {row['median_ms']:.3f} | {row['p95_ms']:.3f} | {jmbs} | {row['throughput_mb_s']:.1f} | {rss} | `{row['digest']}` |")
         lines.append("")
         lines.append(f"WASM zero-import cdylib: `{wasm_info['wasm_raw_bytes']}` B raw / `{wasm_info['wasm_gzip_bytes']}` B gzip-9 / `{wasm_info['wasm_imports']}` imports.")
         md = "\n".join(lines) + "\n"
