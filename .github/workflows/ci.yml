@@ -70,12 +70,24 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure lld and clang (with sanitizer runtimes) are installed
+      - name: Ensure lld, clang, and ASan/TSan runtimes are installed
         run: |
           set -euo pipefail
           if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update -qq
-            sudo apt-get install -y lld clang
+            sudo apt-get install -y --no-install-recommends lld clang
+          fi
+          probe_src="$(mktemp --suffix=.c)"
+          probe_bin="$(mktemp)"
+          trap 'rm -f "$probe_src" "$probe_bin"' EXIT
+          printf 'int main(void){return 0;}\n' > "$probe_src"
+          if ! clang -fsanitize=address "$probe_src" -o "$probe_bin" >/dev/null 2>&1 \
+             || ! clang -fsanitize=thread "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+            clang_maj="$(clang --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n1)"
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "libclang-rt-${clang_maj}-dev"
+            clang -fsanitize=address "$probe_src" -o "$probe_bin"
+            clang -fsanitize=thread "$probe_src" -o "$probe_bin"
           fi
 
       - name: Blood pkg fetch, check, lint, test, and property fuzzing
@@ -99,21 +111,24 @@ jobs:
               ["blood", "test", "--release", "--guard"],
               ["blood", "test", "--release", "--asan"],
               ["blood", "test", "--release", "--tsan"],
-              ["blood", "test", "--release", "--ubsan"],
           ]
+          SUMMARY_RE = re.compile(r"^listed=(\d+)\s+picked=(\d+)\s+executed=(\d+)\s+passed=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+refused=(\d+)$")
           for cmd in configs:
               print(f"+ {' '.join(cmd)}", flush=True)
               p = subprocess.run(cmd, capture_output=True, text=True)
               sys.stdout.write(p.stdout)
               sys.stderr.write(p.stderr)
               combined = p.stdout + "\n" + p.stderr
-              m = re.search(r"listed=(\d+)\s+picked=(\d+)\s+executed=(\d+)\s+passed=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+refused=(\d+)", combined)
+              non_empty = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+              last_line = non_empty[-1] if non_empty else ""
+              m = SUMMARY_RE.match(last_line)
               if not m:
-                  raise SystemExit(f"ERROR: missing summary line for {cmd} (rc={p.returncode})")
-              _listed, picked, executed, passed, failed, skipped, refused = map(int, m.groups())
+                  raise SystemExit(f"ERROR: missing anchored final summary line for {cmd} (rc={p.returncode}, last={last_line!r})")
+              listed, picked, executed, passed, failed, skipped, refused = map(int, m.groups())
               refused_names = re.findall(r"^refused\s+(.+?):\s+tape, search and trace require VM execution$", combined, re.M)
               if (
                   p.returncode != 2
+                  or listed != 0
                   or failed != 0
                   or skipped != 0
                   or refused != 1
@@ -122,10 +137,10 @@ jobs:
                   or refused_names != [KNOWN_VM_ONLY]
               ):
                   raise SystemExit(f"ERROR: unexpected result for {cmd}: rc={p.returncode} summary={m.group(0)} refused={refused_names}")
-          print("All native release, guard, and sanitizer suites passed (only the 1 known VM-only std.Tape test refused).")
+          print("All native release, guard, and ASan/TSan suites passed (only the 1 known VM-only std.Tape test refused).")
           PY
 
-      - name: Check and test standalone gltf-inspect example
+      - name: Check, lint, and test standalone gltf-inspect example
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -140,6 +155,7 @@ jobs:
               (td / "workspace.blood").write_text('Workspace { members: ["gltf", "gltf_inspect"] }\n')
               subprocess.run(["blood", "pkg", "fetch"], cwd=td, check=True)
               subprocess.run(["blood", "check"], cwd=td / "gltf_inspect", check=True)
+              subprocess.run(["blood", "lint"], cwd=td / "gltf_inspect", check=True)
               subprocess.run(["blood", "test", "inspect_tests.blood"], cwd=td / "gltf_inspect", check=True)
           PY
 

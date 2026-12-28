@@ -106,17 +106,20 @@ jobs:
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload conformance report
-        if: always()
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: conformance-report
           path: conformance-report.json
-          if-no-files-found: warn
+          if-no-files-found: error
 
   attach-report:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: conformance
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-attach-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -124,8 +127,10 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: conformance-report
+          path: .
 
       - name: Attach conformance-report.json to release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: conformance-report.json
+          fail_on_unmatched_files: true
