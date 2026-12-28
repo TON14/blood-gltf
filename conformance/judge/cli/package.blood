@@ -1,0 +1,7 @@
+Package {
+    name: "gltf_oracle_cli"
+    entry: "gltf_oracle_cli.main"
+    deps: [
+        Dep { name: "gltf", source: .Path { path: "../gltf" } }
+    ]
+}

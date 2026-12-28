@@ -1,0 +1,51 @@
+{
+  "validator_version": "2.0.0-dev.3.10",
+  "note": "All 9 documented strictness diffs where blood-gltf rejects inputs that gltf-validator 2.0.0-dev.3.10 only warns on or allows as forward-compat placeholders (0 false accepts).",
+  "diffs": {
+    "base/data/accessor/unknown_type.gltf": {
+      "suite": "test/base",
+      "kind": "InvalidValue",
+      "reason": "Rejects unknown accessor.type instead of warning"
+    },
+    "base/data/buffer/data_uri.glb": {
+      "suite": "test/base",
+      "kind": "InvalidBase64",
+      "reason": "Rejects non-base64 data: URI header on buffer"
+    },
+    "base/data/buffer/valid_placeholder.glb": {
+      "suite": "test/base",
+      "kind": "MissingField",
+      "reason": "Rejects non-zero buffer without uri or meshopt fallback: true in GLB"
+    },
+    "base/data/glb/extra_data.glb": {
+      "suite": "test/base",
+      "kind": "LengthMismatch",
+      "reason": "Rejects trailing bytes past declared GLB header length"
+    },
+    "base/data/json/integer_written_as_float.gltf": {
+      "suite": "test/base",
+      "kind": "InvalidJson",
+      "reason": "Rejects float literal (e.g. 1.0) where integer JSON token is expected"
+    },
+    "ext/KHR_lights_punctual/data/light/directional_light_with_range.gltf": {
+      "suite": "test/ext (16 typed KHR_*)",
+      "kind": "InvalidValue",
+      "reason": "Rejects range property on directional light"
+    },
+    "ext/KHR_lights_punctual/data/light/unknown_type.gltf": {
+      "suite": "test/ext (16 typed KHR_*)",
+      "kind": "InvalidValue",
+      "reason": "Rejects unknown KHR_lights_punctual light type"
+    },
+    "ext/KHR_node_visibility/data/node/unexpected_extension.gltf": {
+      "suite": "test/ext (16 typed KHR_*)",
+      "kind": "InvalidValue",
+      "reason": "Rejects KHR_node_visibility placed on materials"
+    },
+    "ext/KHR_animation_pointer/data/animation/channel/target/missing_extension_declaration.gltf": {
+      "suite": "test/ext (other 6 exts)",
+      "kind": "UnsupportedExtension",
+      "reason": "Rejects animation target path 'pointer' without KHR_animation_pointer in extensionsUsed"
+    }
+  }
+}

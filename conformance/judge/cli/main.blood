@@ -1,0 +1,1031 @@
+namespace gltf_oracle_cli
+
+fn is_glb_path(path: str) -> bool {
+    path.ends_with(".glb") || path.ends_with(".GLB")
+}
+
+fn dir_of(path: str) -> str {
+    std.path.parent(path) catch { std.NotFound { .. } => "." }
+}
+
+layer ArgDirLoader: gltf.ResourceLoader needs { std.sys.Env, std.sys.Fs } {
+    fn load(uri: str) -> Vec<u8> fails { gltf.Error } {
+        let args = std.os.args()
+        let src_path = if args.len() >= 2 && args[0].starts_with("--") {
+            args[1]
+        } else if args.len() > 0 {
+            args[0]
+        } else {
+            "."
+        }
+        let base_dir = dir_of(src_path)
+        let full = std.path.join(base_dir, uri)
+        std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => fail gltf.Error.new(.ResourceNotFound, "external file read failed", 0),
+        }
+    }
+}
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => {} }
+}
+
+fn json_str_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(items[i]))
+    }
+    out.push_byte(']')
+    out.into_str() catch { std.Malformed { .. } => "[]" }
+}
+
+fn digest_json(doc: gltf.Document, extra_chunks_len: u64) -> str {
+    let eu = json_str_array(doc.extensions_used.view_of())
+    let er = json_str_array(doc.extensions_required.view_of())
+    let sc = doc.scenes.len()
+    let nd = doc.nodes.len()
+    let ms = doc.meshes.len()
+    let mt = doc.materials.len()
+    let tx = doc.textures.len()
+    let im = doc.images.len()
+    let sm = doc.samplers.len()
+    let cm = doc.cameras.len()
+    let sk = doc.skins.len()
+    let an = doc.animations.len()
+    let ac = doc.accessors.len()
+    let bv = doc.buffer_views.len()
+    let bf = doc.buffers.len()
+    let li = doc.lights.len()
+    let vr = doc.material_variants.len()
+    "{\"scenes\":$sc,\"nodes\":$nd,\"meshes\":$ms,\"materials\":$mt,\"textures\":$tx,\"images\":$im,\"samplers\":$sm,\"cameras\":$cm,\"skins\":$sk,\"animations\":$an,\"accessors\":$ac,\"buffer_views\":$bv,\"buffers\":$bf,\"lights\":$li,\"variants\":$vr,\"ext_used\":$eu,\"ext_req\":$er,\"extra_chunks\":$extra_chunks_len}"
+}
+
+fn has_meshopt_bv(doc: gltf.Document) -> bool {
+    for i in 0..doc.buffer_views.len() {
+        if doc.buffer_views[i].meshopt is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_meshopt_fallback(doc: gltf.Document) -> bool {
+    for i in 0..doc.buffers.len() {
+        if doc.buffers[i].uri is .None && gltf.is_meshopt_fallback_buffer(doc.buffers[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn acc_uses_meshopt(doc: gltf.Document, acc_idx: u64) -> bool {
+    if acc_idx >= doc.accessors.len() { return false }
+    if doc.accessors[acc_idx].buffer_view is .Some(bv_idx) {
+        if bv_idx < doc.buffer_views.len() {
+            return doc.buffer_views[bv_idx].meshopt is .Some(_)
+        }
+    }
+    false
+}
+
+fn run_deep_extract(doc: gltf.Document, bufs: [Vec<u8>], limits: gltf.Limits) fails { gltf.Error } {
+    for mi in 0..doc.meshes.len() {
+        let prims = doc.meshes[mi].primitives.view_of()
+        let has_draco_or_meshopt = false
+        for pi in 0..prims.len() {
+            let p = prims[pi]
+            if p.draco is .Some(_) {
+                has_draco_or_meshopt = true
+            } else {
+                if p.indices is .Some(idx_a) {
+                    if acc_uses_meshopt(doc, idx_a) {
+                        has_draco_or_meshopt = true
+                    }
+                }
+                for ai in 0..p.attributes.len() {
+                    if acc_uses_meshopt(doc, p.attributes[ai].accessor) {
+                        has_draco_or_meshopt = true
+                    }
+                }
+            }
+        }
+        if has_draco_or_meshopt {
+            continue
+        }
+        gltf.validate_mesh_indices(doc, bufs, mi, limits)?
+        let _ = gltf.mesh_bounds(doc, bufs, mi, limits)?
+        for pi in 0..prims.len() {
+            let p = prims[pi]
+            for ai in 0..p.attributes.len() {
+                let sem = p.attributes[ai].semantic
+                let acc_i = p.attributes[ai].accessor
+                if sem == "POSITION" || sem == "NORMAL" {
+                    let _ = gltf.accessor_vec3_in(doc, bufs, acc_i, limits)?
+                } else if sem == "TANGENT" || sem.starts_with("WEIGHTS_") {
+                    let _ = gltf.accessor_vec4_in(doc, bufs, acc_i, limits)?
+                } else if sem.starts_with("TEXCOORD_") {
+                    let _ = gltf.accessor_vec2_in(doc, bufs, acc_i, limits)?
+                } else if sem.starts_with("JOINTS_") {
+                    let _ = gltf.accessor_joints_in(doc, bufs, acc_i, limits)?
+                }
+            }
+        }
+    }
+    let worlds = gltf.world_matrices(doc)?
+    for si in 0..doc.skins.len() {
+        let sk = doc.skins[si]
+        if sk.inverse_bind_matrices is .Some(ibm_idx) {
+            if acc_uses_meshopt(doc, ibm_idx) { continue }
+        }
+        let _ = gltf.skin_matrices(doc, worlds.view_of(), bufs, si, limits)?
+    }
+    for ai in 0..doc.animations.len() {
+        let anim = doc.animations[ai]
+        let anim_meshopt = false
+        let anim_no_bv = false
+        for si in 0..anim.samplers.len() {
+            if acc_uses_meshopt(doc, anim.samplers[si].input) || acc_uses_meshopt(doc, anim.samplers[si].output) {
+                anim_meshopt = true
+            }
+            let in_i = anim.samplers[si].input
+            let out_i = anim.samplers[si].output
+            if in_i < doc.accessors.len() && doc.accessors[in_i].buffer_view is .None {
+                anim_no_bv = true
+            }
+            if out_i < doc.accessors.len() && doc.accessors[out_i].buffer_view is .None {
+                anim_no_bv = true
+            }
+        }
+        if anim_meshopt || anim_no_bv { continue }
+        gltf.validate_animation_timestamps(doc, bufs, ai, limits)?
+        for ci in 0..anim.channels.len() {
+            let ch = anim.channels[ci]
+            let smp = anim.samplers[ch.sampler]
+            let times = gltf.accessor_scalar_f32_in(doc, bufs, smp.input, limits)?
+            let t_mid: f32 = if times.len() >= 2 {
+                (times[0] + times[times.len() - 1]) * 0.5
+            } else if times.len() == 1 {
+                times[0]
+            } else {
+                0.0
+            }
+            match ch.target_path {
+                .Translation => {
+                    let vals = gltf.accessor_vec3_in(doc, bufs, smp.output, limits)?
+                    let _ = gltf.sample_vec3(times.view_of(), vals.view_of(), smp.interpolation, t_mid)?
+                },
+                .Scale => {
+                    let vals = gltf.accessor_vec3_in(doc, bufs, smp.output, limits)?
+                    let _ = gltf.sample_vec3(times.view_of(), vals.view_of(), smp.interpolation, t_mid)?
+                },
+                .Rotation => {
+                    let vals = gltf.accessor_vec4_in(doc, bufs, smp.output, limits)?
+                    let _ = gltf.sample_quat(times.view_of(), vals.view_of(), smp.interpolation, t_mid)?
+                },
+                .Weights => {
+                    let vals = gltf.accessor_scalar_f32_in(doc, bufs, smp.output, limits)?
+                    let mult: u64 = if smp.interpolation == .CubicSpline { 3 } else { 1 }
+                    let denom = times.len() * mult
+                    if denom > 0 && (vals.len() % denom) == 0 && vals.len() > 0 {
+                        let tc = vals.len() / denom
+                        let _ = gltf.sample_weights(times.view_of(), vals.view_of(), smp.interpolation, tc, t_mid)?
+                    }
+                },
+                .Pointer => {
+                    // KHR_animation_pointer targets arbitrary typed JSON properties; already validated structurally.
+                    let _ = times
+                },
+            }
+        }
+    }
+    gltf.validate_buffers(doc, bufs, limits)?
+}
+
+fn verify_draco(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            write_line("{\"ok\":false,\"kind\":\"IoError\",\"msg\":\"read failed\"}\n")
+            return 2
+        },
+    }
+    let limits = gltf.Limits.default()
+    let res: Result<u64, gltf.Error> = provide { ArgDirLoader } {
+        try {
+            let (doc_in, bin) = if is_glb_path(path) {
+                let glb = gltf.parse_glb(raw.view_of(), limits)?
+                let doc = gltf.from_glb(glb, limits)?
+                (doc, move glb.bin)
+            } else {
+                let doc = gltf.parse(raw.view_of(), limits)?
+                let empty: Vec<u8> = Vec.new()
+                (doc, empty)
+            }
+            let draco_prims: u64 = 0
+            for mi in 0..doc_in.meshes.len() {
+                for pi in 0..doc_in.meshes[mi].primitives.len() {
+                    if doc_in.meshes[mi].primitives[pi].draco is .Some(_) {
+                        draco_prims = draco_prims + 1
+                    }
+                }
+            }
+            if draco_prims == 0 {
+                fail gltf.Error.new(.InvalidValue, "no KHR_draco_mesh_compression primitives found", 0)
+            }
+            let (doc_out, bufs) = gltf.resolve_all_buffers_and_draco_with(move doc_in, bin.view_of(), limits)?
+            gltf.validate_with_limits(doc_out, .None, limits)?
+            gltf.validate_buffers(doc_out, bufs.view_of(), limits)?
+            let remaining: u64 = 0
+            for mi in 0..doc_out.meshes.len() {
+                for pi in 0..doc_out.meshes[mi].primitives.len() {
+                    if doc_out.meshes[mi].primitives[pi].draco is .Some(_) {
+                        remaining = remaining + 1
+                    }
+                }
+            }
+            if remaining > 0 {
+                fail gltf.Error.new(.InvalidValue, "Draco extension remnant left after decompression", remaining)
+            }
+            for i in 0..doc_out.extensions_used.len() {
+                if doc_out.extensions_used[i] == "KHR_draco_mesh_compression" {
+                    fail gltf.Error.new(.InvalidValue, "KHR_draco_mesh_compression left in extensionsUsed", i)
+                }
+            }
+            for i in 0..doc_out.extensions_required.len() {
+                if doc_out.extensions_required[i] == "KHR_draco_mesh_compression" {
+                    fail gltf.Error.new(.InvalidValue, "KHR_draco_mesh_compression left in extensionsRequired", i)
+                }
+            }
+            let _ = gltf.encode_document(doc_out)?
+            .Ok(draco_prims)
+        } catch {
+            e => .Err(e),
+        }
+    }
+    match move res {
+        .Ok(cnt) => {
+            write_line("{\"ok\":true,\"draco_prims\":$cnt}\n")
+            0
+        },
+        .Err(err) => {
+            let ks = std.text.show(err.kind)
+            let mj = std.json.encode(err.message)
+            write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+            1
+        },
+    }
+}
+
+fn run_one(path: str, roundtrip_out: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            write_line("{\"ok\":false,\"parse_ok\":false,\"kind\":\"IoError\",\"msg\":\"read failed\"}\n")
+            return 2
+        },
+    }
+    let limits = gltf.Limits.default()
+
+    if is_glb_path(path) {
+        let parsed: Result<(gltf.Document, Vec<u8>, Vec<gltf.GlbExtraChunk>), gltf.Error> = try {
+            let glb = gltf.parse_glb(raw.view_of(), limits)?
+            let doc = gltf.from_glb(glb, limits)?
+            .Ok((doc, move glb.bin, move glb.extra_chunks))
+        } catch {
+            e => .Err(e),
+        }
+        match move parsed {
+            .Err(err) => {
+                let kind_str = std.text.show(err.kind)
+                let msg = std.json.encode(err.message)
+                write_line("{\"ok\":false,\"parse_ok\":false,\"kind\":\"$kind_str\",\"msg\":$msg}\n")
+                1
+            },
+            .Ok((doc, bin, extra_chunks)) => {
+                let codec_meshopt = has_meshopt_bv(doc)
+                let has_fb = has_meshopt_fallback(doc)
+                let digest_before = digest_json(doc, extra_chunks.len())
+                let ext_used_j = json_str_array(doc.extensions_used.view_of())
+                let ext_req_j = json_str_array(doc.extensions_required.view_of())
+                let deep_res: Result<(), gltf.Error> = provide { ArgDirLoader } {
+                    try {
+                        if has_fb {
+                            let _ = gltf.world_matrices(doc)?
+                        } else {
+                            let bufs = gltf.resolve_all_buffers(doc, bin.view_of(), limits)?
+                            run_deep_extract(doc, bufs.view_of(), limits)?
+                            for ii in 0..doc.images.len() {
+                                let img = doc.images[ii]
+                                if img.buffer_view is .Some(bv_i) {
+                                    if bv_i < doc.buffer_views.len() && doc.buffer_views[bv_i].meshopt is .Some(_) {
+                                        continue
+                                    }
+                                }
+                                let (mime, img_bytes) = gltf.resolve_image_with(doc, bufs.view_of(), ii, limits)?
+                                gltf.validate_image_bytes(mime, img_bytes.view_of())?
+                            }
+                        }
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                }
+                let ok = true
+                let kind_str = ""
+                let msg_j = "\"\""
+                if deep_res is .Err(err) {
+                    ok = false
+                    kind_str = std.text.show(err.kind)
+                    msg_j = std.json.encode(err.message)
+                }
+                let rt_ok = true
+                let rt_err: str = ""
+                let digest_after = "null"
+                if roundtrip_out is .Some(out_path) {
+                    let rt_res: Result<(Vec<u8>, str), gltf.Error> = try {
+                        let json_enc = gltf.encode_document(doc)?
+                        let glb_enc = gltf.encode_glb_with_chunks(json_enc.view_of(), bin.view_of(), extra_chunks.view_of(), limits)?
+                        let glb2 = gltf.parse_glb(glb_enc.view_of(), limits)?
+                        let doc2 = gltf.from_glb(glb2, limits)?
+                        let d2 = digest_json(doc2, glb2.extra_chunks.len())
+                        .Ok((glb_enc, d2))
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match move rt_res {
+                        .Ok((enc, d2)) => {
+                            digest_after = d2
+                            std.sys.Fs.write(out_path, enc) catch {
+                                std.sys.IoError { .. } => {
+                                    rt_ok = false
+                                    rt_err = "write roundtrip failed"
+                                },
+                            }
+                        },
+                        .Err(e) => {
+                            rt_ok = false
+                            rt_err = e.message.clone()
+                        },
+                    }
+                }
+                let rt_err_j = std.json.encode(rt_err)
+                write_line("{\"ok\":$ok,\"parse_ok\":true,\"kind\":\"$kind_str\",\"msg\":$msg_j,\"codec_meshopt\":$codec_meshopt,\"ext_used\":$ext_used_j,\"ext_req\":$ext_req_j,\"digest\":$digest_before,\"rt_ok\":$rt_ok,\"rt_err\":$rt_err_j,\"rt_digest\":$digest_after}\n")
+                if ok && rt_ok { 0 } else if !ok { 1 } else { 3 }
+            },
+        }
+    } else {
+        let parsed: Result<gltf.Document, gltf.Error> = try {
+            .Ok(gltf.parse(raw.view_of(), limits)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move parsed {
+            .Err(err) => {
+                let kind_str = std.text.show(err.kind)
+                let msg = std.json.encode(err.message)
+                write_line("{\"ok\":false,\"parse_ok\":false,\"kind\":\"$kind_str\",\"msg\":$msg}\n")
+                1
+            },
+            .Ok(doc) => {
+                let codec_meshopt = has_meshopt_bv(doc)
+                let digest_before = digest_json(doc, 0)
+                let ext_used_j = json_str_array(doc.extensions_used.view_of())
+                let ext_req_j = json_str_array(doc.extensions_required.view_of())
+                let has_glb_placeholder = doc.buffers.len() > 0 && doc.buffers[0].uri is .None
+                let has_fb = has_meshopt_fallback(doc)
+                let deep_res: Result<(), gltf.Error> = provide { ArgDirLoader } {
+                    try {
+                        if has_glb_placeholder || has_fb {
+                            let _ = gltf.world_matrices(doc)?
+                        } else {
+                            let bufs = gltf.resolve_all_buffers_with(doc, [], limits)?
+                            run_deep_extract(doc, bufs.view_of(), limits)?
+                            for ii in 0..doc.images.len() {
+                                let img = doc.images[ii]
+                                if img.buffer_view is .Some(bv_i) {
+                                    if bv_i < doc.buffer_views.len() && doc.buffer_views[bv_i].meshopt is .Some(_) {
+                                        continue
+                                    }
+                                }
+                                let (mime, img_bytes) = gltf.resolve_image_with(doc, bufs.view_of(), ii, limits)?
+                                gltf.validate_image_bytes(mime, img_bytes.view_of())?
+                            }
+                        }
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                }
+                let ok = true
+                let kind_str = ""
+                let msg_j = "\"\""
+                if deep_res is .Err(err) {
+                    ok = false
+                    kind_str = std.text.show(err.kind)
+                    msg_j = std.json.encode(err.message)
+                }
+                let rt_ok = true
+                let rt_err: str = ""
+                let digest_after = "null"
+                if roundtrip_out is .Some(out_path) {
+                    let rt_res: Result<(Vec<u8>, str), gltf.Error> = try {
+                        let json_enc = gltf.encode_document(doc)?
+                        let doc2 = gltf.parse(json_enc.view_of(), limits)?
+                        let d2 = digest_json(doc2, 0)
+                        .Ok((json_enc, d2))
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match move rt_res {
+                        .Ok((enc, d2)) => {
+                            digest_after = d2
+                            std.sys.Fs.write(out_path, enc) catch {
+                                std.sys.IoError { .. } => {
+                                    rt_ok = false
+                                    rt_err = "write roundtrip failed"
+                                },
+                            }
+                        },
+                        .Err(e) => {
+                            rt_ok = false
+                            rt_err = e.message.clone()
+                        },
+                    }
+                }
+                let rt_err_j = std.json.encode(rt_err)
+                write_line("{\"ok\":$ok,\"parse_ok\":true,\"kind\":\"$kind_str\",\"msg\":$msg_j,\"codec_meshopt\":$codec_meshopt,\"ext_used\":$ext_used_j,\"ext_req\":$ext_req_j,\"digest\":$digest_before,\"rt_ok\":$rt_ok,\"rt_err\":$rt_err_j,\"rt_digest\":$digest_after}\n")
+                if ok && rt_ok { 0 } else if !ok { 1 } else { 3 }
+            },
+        }
+    }
+}
+
+fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !gltf.is_finite_f64(v) {
+        out.push_str("null")
+    } else {
+        out.push_str(std.json.encode(v))
+    }
+}
+
+fn push_json_f32(mut out: std.bytes.Bytes, v: f32) {
+    push_json_f64(mut out, v.to_f64())
+}
+
+fn acc_type_str(t: gltf.AccessorType) -> str {
+    match t {
+        .Scalar => "SCALAR",
+        .Vec2 => "VEC2",
+        .Vec3 => "VEC3",
+        .Vec4 => "VEC4",
+        .Mat2 => "MAT2",
+        .Mat3 => "MAT3",
+        .Mat4 => "MAT4",
+    }
+}
+
+fn dump_mat4_f64(mut out: std.bytes.Bytes, m: [f64; 16]) {
+    out.push_byte('[')
+    for k in 0..16u64 {
+        if k > 0 { out.push_byte(',') }
+        push_json_f64(mut out, m[k])
+    }
+    out.push_byte(']')
+}
+
+fn dump_tex_transform(mut out: std.bytes.Bytes, tag: str, mat_i: u64, ti: Option<gltf.TextureTransform>, first: bool) -> bool {
+    let .Some(tt) = ti else { return first }
+    if !first { out.push_byte(',') }
+    let m = gltf.texture_transform_mat3(tt)
+    out.push_str("{\"mat\":$mat_i,\"slot\":\"$tag\",\"offset\":[")
+    push_json_f64(mut out, tt.offset[0])
+    out.push_byte(',')
+    push_json_f64(mut out, tt.offset[1])
+    out.push_str("],\"rotation\":")
+    push_json_f64(mut out, tt.rotation)
+    out.push_str(",\"scale\":[")
+    push_json_f64(mut out, tt.scale[0])
+    out.push_byte(',')
+    push_json_f64(mut out, tt.scale[1])
+    out.push_str("],\"mat3\":[")
+    for k in 0..9u64 {
+        if k > 0 { out.push_byte(',') }
+        push_json_f64(mut out, m[k])
+    }
+    out.push_str("]}")
+    false
+}
+
+fn is_draco_acc(doc: gltf.Document, acc_idx: u64) -> bool {
+    for mi in 0..doc.meshes.len() {
+        for pi in 0..doc.meshes[mi].primitives.len() {
+            let p = doc.meshes[mi].primitives[pi]
+            if p.draco is .Some(_) {
+                if p.indices is .Some(ia) && ia == acc_idx { return true }
+                for ai in 0..p.attributes.len() {
+                    if p.attributes[ai].accessor == acc_idx { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dump_numeric_doc(doc: gltf.Document, bufs: [Vec<u8>], limits: gltf.Limits) -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let res: Result<(), gltf.Error> = try {
+        let worlds = gltf.world_matrices(doc)?
+        out.push_str("{\"ok\":true,\"world_matrices\":[")
+        for i in 0..worlds.len() {
+            if i > 0 { out.push_byte(',') }
+            dump_mat4_f64(mut out, worlds[i])
+        }
+        out.push_str("],\"accessors\":[")
+        for i in 0..doc.accessors.len() {
+            if i > 0 { out.push_byte(',') }
+            let acc = doc.accessors[i]
+            let is_mo = acc_uses_meshopt(doc, i)
+            let is_dr = is_draco_acc(doc, i)
+            let tname = acc_type_str(acc.accessor_type)
+            let cnt = acc.count
+            out.push_str("{\"idx\":$i,\"type\":\"$tname\",\"count\":$cnt,\"skip\":")
+            if is_mo || is_dr {
+                out.push_str("true,\"floats\":null,\"uints\":null}")
+                continue
+            }
+            out.push_str("false,\"floats\":[")
+            match acc.accessor_type {
+                .Scalar => {
+                    let vs = gltf.accessor_scalar_f32_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        push_json_f32(mut out, vs[k])
+                    }
+                },
+                .Vec2 => {
+                    let vs = gltf.accessor_vec2_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        push_json_f32(mut out, vs[k][0])
+                        out.push_byte(',')
+                        push_json_f32(mut out, vs[k][1])
+                    }
+                },
+                .Vec3 => {
+                    let vs = gltf.accessor_vec3_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        push_json_f32(mut out, vs[k][0])
+                        out.push_byte(',')
+                        push_json_f32(mut out, vs[k][1])
+                        out.push_byte(',')
+                        push_json_f32(mut out, vs[k][2])
+                    }
+                },
+                .Vec4 => {
+                    let vs = gltf.accessor_vec4_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        push_json_f32(mut out, vs[k][0])
+                        out.push_byte(',')
+                        push_json_f32(mut out, vs[k][1])
+                        out.push_byte(',')
+                        push_json_f32(mut out, vs[k][2])
+                        out.push_byte(',')
+                        push_json_f32(mut out, vs[k][3])
+                    }
+                },
+                .Mat2 => {
+                    let vs = gltf.accessor_mat2_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        for c in 0..4u64 {
+                            if c > 0 { out.push_byte(',') }
+                            push_json_f32(mut out, vs[k][c])
+                        }
+                    }
+                },
+                .Mat3 => {
+                    let vs = gltf.accessor_mat3_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        for c in 0..9u64 {
+                            if c > 0 { out.push_byte(',') }
+                            push_json_f32(mut out, vs[k][c])
+                        }
+                    }
+                },
+                .Mat4 => {
+                    let vs = gltf.accessor_mat4_in(doc, bufs, i, limits)?
+                    for k in 0..vs.len() {
+                        if k > 0 { out.push_byte(',') }
+                        for c in 0..16u64 {
+                            if c > 0 { out.push_byte(',') }
+                            push_json_f32(mut out, vs[k][c])
+                        }
+                    }
+                },
+            }
+            out.push_str("],\"uints\":")
+            if acc.accessor_type == .Scalar && !acc.normalized && (acc.component_type == .UnsignedByte || acc.component_type == .UnsignedShort || acc.component_type == .UnsignedInt) {
+                let ids = gltf.accessor_indices_in(doc, bufs, i, limits)?
+                out.push_byte('[')
+                for k in 0..ids.len() {
+                    if k > 0 { out.push_byte(',') }
+                    out.push_u64(ids[k].to_u64())
+                }
+                out.push_byte(']')
+            } else if acc.accessor_type == .Vec4 && !acc.normalized && (acc.component_type == .UnsignedByte || acc.component_type == .UnsignedShort) {
+                let js = gltf.accessor_joints_in(doc, bufs, i, limits)?
+                out.push_byte('[')
+                for k in 0..js.len() {
+                    if k > 0 { out.push_byte(',') }
+                    out.push_u64(js[k][0].to_u64())
+                    out.push_byte(',')
+                    out.push_u64(js[k][1].to_u64())
+                    out.push_byte(',')
+                    out.push_u64(js[k][2].to_u64())
+                    out.push_byte(',')
+                    out.push_u64(js[k][3].to_u64())
+                }
+                out.push_byte(']')
+            } else {
+                out.push_str("null")
+            }
+            out.push_byte('}')
+        }
+        out.push_str("],\"mesh_bounds\":[")
+        for mi in 0..doc.meshes.len() {
+            if mi > 0 { out.push_byte(',') }
+            let skip_m = false
+            for pi in 0..doc.meshes[mi].primitives.len() {
+                let p = doc.meshes[mi].primitives[pi]
+                if p.draco is .Some(_) { skip_m = true }
+                if gltf.primitive_attribute(p, "POSITION") is .Some(pa) {
+                    if acc_uses_meshopt(doc, pa) { skip_m = true }
+                }
+            }
+            if skip_m {
+                out.push_str("null")
+            } else if gltf.mesh_bounds(doc, bufs, mi, limits)? is .Some((lo, hi)) {
+                out.push_str("[[")
+                push_json_f32(mut out, lo[0])
+                out.push_byte(',')
+                push_json_f32(mut out, lo[1])
+                out.push_byte(',')
+                push_json_f32(mut out, lo[2])
+                out.push_str("],[")
+                push_json_f32(mut out, hi[0])
+                out.push_byte(',')
+                push_json_f32(mut out, hi[1])
+                out.push_byte(',')
+                push_json_f32(mut out, hi[2])
+                out.push_str("]]")
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_str("],\"skin_matrices\":[")
+        for si in 0..doc.skins.len() {
+            if si > 0 { out.push_byte(',') }
+            let sk = doc.skins[si]
+            let skip_s = false
+            if sk.inverse_bind_matrices is .Some(ib) {
+                if acc_uses_meshopt(doc, ib) { skip_s = true }
+            }
+            if skip_s {
+                out.push_str("null")
+            } else {
+                let sms = gltf.skin_matrices(doc, worlds.view_of(), bufs, si, limits)?
+                out.push_byte('[')
+                for k in 0..sms.len() {
+                    if k > 0 { out.push_byte(',') }
+                    dump_mat4_f64(mut out, sms[k])
+                }
+                out.push_byte(']')
+            }
+        }
+        out.push_str("],\"tex_transforms\":[")
+        let tt_first = true
+        for mi in 0..doc.materials.len() {
+            let mat = doc.materials[mi]
+            if mat.pbr.base_color_texture is .Some(ti) {
+                tt_first = dump_tex_transform(mut out, "baseColor", mi, ti.transform, tt_first)
+            }
+            if mat.pbr.metallic_roughness_texture is .Some(ti) {
+                tt_first = dump_tex_transform(mut out, "metallicRoughness", mi, ti.transform, tt_first)
+            }
+            if mat.normal_texture is .Some(ni) {
+                tt_first = dump_tex_transform(mut out, "normal", mi, ni.transform, tt_first)
+            }
+            if mat.occlusion_texture is .Some(oi) {
+                tt_first = dump_tex_transform(mut out, "occlusion", mi, oi.transform, tt_first)
+            }
+            if mat.emissive_texture is .Some(ti) {
+                tt_first = dump_tex_transform(mut out, "emissive", mi, ti.transform, tt_first)
+            }
+        }
+        out.push_str("],\"anim_samples\":[")
+        let an_first = true
+        for ai in 0..doc.animations.len() {
+            let anim = doc.animations[ai]
+            for ci in 0..anim.channels.len() {
+                let ch = anim.channels[ci]
+                if ch.target_path == .Pointer { continue }
+                let smp = anim.samplers[ch.sampler]
+                if acc_uses_meshopt(doc, smp.input) || acc_uses_meshopt(doc, smp.output) { continue }
+                if doc.accessors[smp.input].buffer_view is .None { continue }
+                let times = gltf.accessor_scalar_f32_in(doc, bufs, smp.input, limits)?
+                if times.len() == 0 { continue }
+                let t0 = times[0]
+                let tn = times[times.len() - 1]
+                let tmid: f32 = if times.len() >= 2 { (times[0] + times[1]) * 0.5 } else { t0 }
+                let probes: [f32; 5] = [t0 - 0.1, t0, tmid, tn, tn + 0.1]
+                let interp_s = match smp.interpolation {
+                    .Linear => "LINEAR",
+                    .Step => "STEP",
+                    .CubicSpline => "CUBICSPLINE",
+                }
+                let path_s = match ch.target_path {
+                    .Translation => "translation",
+                    .Rotation => "rotation",
+                    .Scale => "scale",
+                    .Weights => "weights",
+                    .Pointer => "pointer",
+                }
+                let in_i = smp.input
+                let out_i = smp.output
+                if !an_first { out.push_byte(',') }
+                an_first = false
+                out.push_str("{\"anim\":$ai,\"ch\":$ci,\"in\":$in_i,\"out\":$out_i,\"interp\":\"$interp_s\",\"path\":\"$path_s\",\"probes\":[")
+                for pk in 0..5u64 {
+                    if pk > 0 { out.push_byte(',') }
+                    push_json_f32(mut out, probes[pk])
+                }
+                out.push_str("],\"samples\":[")
+                match ch.target_path {
+                    .Translation => {
+                        let vals = gltf.accessor_vec3_in(doc, bufs, smp.output, limits)?
+                        for pk in 0..5u64 {
+                            if pk > 0 { out.push_byte(',') }
+                            let v = gltf.sample_vec3(times.view_of(), vals.view_of(), smp.interpolation, probes[pk])?
+                            out.push_byte('[')
+                            push_json_f32(mut out, v[0])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[1])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[2])
+                            out.push_byte(']')
+                        }
+                    },
+                    .Scale => {
+                        let vals = gltf.accessor_vec3_in(doc, bufs, smp.output, limits)?
+                        for pk in 0..5u64 {
+                            if pk > 0 { out.push_byte(',') }
+                            let v = gltf.sample_vec3(times.view_of(), vals.view_of(), smp.interpolation, probes[pk])?
+                            out.push_byte('[')
+                            push_json_f32(mut out, v[0])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[1])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[2])
+                            out.push_byte(']')
+                        }
+                    },
+                    .Rotation => {
+                        let vals = gltf.accessor_vec4_in(doc, bufs, smp.output, limits)?
+                        for pk in 0..5u64 {
+                            if pk > 0 { out.push_byte(',') }
+                            let v = gltf.sample_quat(times.view_of(), vals.view_of(), smp.interpolation, probes[pk])?
+                            out.push_byte('[')
+                            push_json_f32(mut out, v[0])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[1])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[2])
+                            out.push_byte(',')
+                            push_json_f32(mut out, v[3])
+                            out.push_byte(']')
+                        }
+                    },
+                    .Weights => {
+                        let vals = gltf.accessor_scalar_f32_in(doc, bufs, smp.output, limits)?
+                        let mult: u64 = if smp.interpolation == .CubicSpline { 3 } else { 1 }
+                        let denom = times.len() * mult
+                        let tc = if denom > 0 { vals.len() / denom } else { 0 }
+                        for pk in 0..5u64 {
+                            if pk > 0 { out.push_byte(',') }
+                            let wv = gltf.sample_weights(times.view_of(), vals.view_of(), smp.interpolation, tc, probes[pk])?
+                            out.push_byte('[')
+                            for wk in 0..wv.len() {
+                                if wk > 0 { out.push_byte(',') }
+                                push_json_f32(mut out, wv[wk])
+                            }
+                            out.push_byte(']')
+                        }
+                    },
+                    .Pointer => {},
+                }
+                out.push_str("]}")
+            }
+        }
+        out.push_str("],\"smooth_normals\":[")
+        let sn_first = true
+        for ni in 0..doc.nodes.len() {
+            if doc.nodes[ni].mesh is .Some(mi) {
+                let p = doc.meshes[mi].primitives[0]
+                if p.mode == .Triangles && p.draco is .None {
+                    if p.indices is .Some(ia) {
+                        if gltf.primitive_attribute(p, "POSITION") is .Some(pa) {
+                            if !acc_uses_meshopt(doc, ia) && !acc_uses_meshopt(doc, pa) {
+                                let ids = gltf.accessor_indices_in(doc, bufs, ia, limits)?
+                                if ids.len() > 0 && ids.len() <= 3000 && (ids.len() % 3) == 0 {
+                                    let pos = gltf.accessor_vec3_in(doc, bufs, pa, limits)?
+                                    let norms = gltf.compute_smooth_normals(pos.view_of(), ids.view_of())?
+                                    let bounds_opt = gltf.mesh_bounds(doc, bufs, mi, limits)?
+                                    let .Some((blo, bhi)) = bounds_opt else { continue }
+                                    let (tlo, thi) = gltf.transform_aabb(worlds[ni], blo, bhi)?
+                                    if !sn_first { out.push_byte(',') }
+                                    sn_first = false
+                                    out.push_str("{\"node\":$ni,\"mesh\":$mi,\"pos\":$pa,\"idx\":$ia,\"normals\":[")
+                                    for nk in 0..norms.len() {
+                                        if nk > 0 { out.push_byte(',') }
+                                        push_json_f32(mut out, norms[nk][0])
+                                        out.push_byte(',')
+                                        push_json_f32(mut out, norms[nk][1])
+                                        out.push_byte(',')
+                                        push_json_f32(mut out, norms[nk][2])
+                                    }
+                                    out.push_str("],\"aabb\":[[")
+                                    push_json_f32(mut out, tlo[0])
+                                    out.push_byte(',')
+                                    push_json_f32(mut out, tlo[1])
+                                    out.push_byte(',')
+                                    push_json_f32(mut out, tlo[2])
+                                    out.push_str("],[")
+                                    push_json_f32(mut out, thi[0])
+                                    out.push_byte(',')
+                                    push_json_f32(mut out, thi[1])
+                                    out.push_byte(',')
+                                    push_json_f32(mut out, thi[2])
+                                    out.push_str("]]}")
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str("]}\n")
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if res is .Err(err) {
+        let ks = std.text.show(err.kind)
+        let mj = std.json.encode(err.message)
+        write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+        return 1
+    }
+    let txt = out.into_str() catch { std.Malformed { .. } => "{\"ok\":false,\"kind\":\"Utf8\"}\n" }
+    write_line(txt)
+    0
+}
+
+fn dump_numeric(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            write_line("{\"ok\":false,\"kind\":\"IoError\",\"msg\":\"read failed\"}\n")
+            return 2
+        },
+    }
+    let limits = gltf.Limits.default()
+    if is_glb_path(path) {
+        let parsed: Result<(gltf.Document, Vec<u8>), gltf.Error> = try {
+            let glb = gltf.parse_glb(raw.view_of(), limits)?
+            let doc = gltf.from_glb(glb, limits)?
+            .Ok((doc, move glb.bin))
+        } catch { e => .Err(e) }
+        match move parsed {
+            .Err(err) => {
+                let ks = std.text.show(err.kind)
+                let mj = std.json.encode(err.message)
+                write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+                1
+            },
+            .Ok((doc, bin)) => {
+                if has_meshopt_fallback(doc) {
+                    write_line("{\"ok\":true,\"skip_meshopt_fallback\":true,\"world_matrices\":[],\"accessors\":[]}\n")
+                    return 0
+                }
+                let bufs_res: Result<Vec<Vec<u8>>, gltf.Error> = provide { ArgDirLoader } {
+                    try { .Ok(gltf.resolve_all_buffers(doc, bin.view_of(), limits)?) } catch { e => .Err(e) }
+                }
+                match move bufs_res {
+                    .Err(err) => {
+                        let ks = std.text.show(err.kind)
+                        let mj = std.json.encode(err.message)
+                        write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+                        1
+                    },
+                    .Ok(bufs) => dump_numeric_doc(doc, bufs.view_of(), limits),
+                }
+            },
+        }
+    } else {
+        let parsed: Result<gltf.Document, gltf.Error> = try { .Ok(gltf.parse(raw.view_of(), limits)?) } catch { e => .Err(e) }
+        match move parsed {
+            .Err(err) => {
+                let ks = std.text.show(err.kind)
+                let mj = std.json.encode(err.message)
+                write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+                1
+            },
+            .Ok(doc) => {
+                if has_meshopt_fallback(doc) || (doc.buffers.len() > 0 && doc.buffers[0].uri is .None) {
+                    write_line("{\"ok\":true,\"skip_meshopt_fallback\":true,\"world_matrices\":[],\"accessors\":[]}\n")
+                    return 0
+                }
+                let bufs_res: Result<Vec<Vec<u8>>, gltf.Error> = provide { ArgDirLoader } {
+                    try { .Ok(gltf.resolve_all_buffers_with(doc, [], limits)?) } catch { e => .Err(e) }
+                }
+                match move bufs_res {
+                    .Err(err) => {
+                        let ks = std.text.show(err.kind)
+                        let mj = std.json.encode(err.message)
+                        write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+                        1
+                    },
+                    .Ok(bufs) => dump_numeric_doc(doc, bufs.view_of(), limits),
+                }
+            },
+        }
+    }
+}
+
+fn dump_roundtrip_json(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            write_line("{\"ok\":false,\"kind\":\"IoError\"}\n")
+            return 2
+        },
+    }
+    let limits = gltf.Limits.default()
+    let enc_res: Result<(str, str, u64, u64), gltf.Error> = try {
+        if is_glb_path(path) {
+            let glb = gltf.parse_glb(raw.view_of(), limits)?
+            let doc1 = gltf.from_glb(glb, limits)?
+            let j1 = gltf.encode_document(doc1)?
+            let glb2 = gltf.encode_glb_with_chunks(j1.view_of(), glb.bin.view_of(), glb.extra_chunks.view_of(), limits)?
+            let glb2p = gltf.parse_glb(glb2.view_of(), limits)?
+            let doc2 = gltf.from_glb(glb2p, limits)?
+            let j2 = gltf.encode_document(doc2)?
+            let s1 = std.text.from_utf8_slice(j1.view_of()) catch { std.Malformed { at } => fail gltf.Error.new(.InvalidUtf8, "enc1 utf8", at) }
+            let s2 = std.text.from_utf8_slice(j2.view_of()) catch { std.Malformed { at } => fail gltf.Error.new(.InvalidUtf8, "enc2 utf8", at) }
+            .Ok((s1, s2, glb.extra_chunks.len(), glb2p.extra_chunks.len()))
+        } else {
+            let doc1 = gltf.parse(raw.view_of(), limits)?
+            let j1 = gltf.encode_document(doc1)?
+            let doc2 = gltf.parse(j1.view_of(), limits)?
+            let j2 = gltf.encode_document(doc2)?
+            let s1 = std.text.from_utf8_slice(j1.view_of()) catch { std.Malformed { at } => fail gltf.Error.new(.InvalidUtf8, "enc1 utf8", at) }
+            let s2 = std.text.from_utf8_slice(j2.view_of()) catch { std.Malformed { at } => fail gltf.Error.new(.InvalidUtf8, "enc2 utf8", at) }
+            .Ok((s1, s2, 0, 0))
+        }
+    } catch { e => .Err(e) }
+    match move enc_res {
+        .Err(err) => {
+            let ks = std.text.show(err.kind)
+            let mj = std.json.encode(err.message)
+            write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+            1
+        },
+        .Ok((s1, s2, ec1, ec2)) => {
+            let same = s1 == s2 && ec1 == ec2
+            write_line("{\"ok\":true,\"idempotent\":$same,\"ec1\":$ec1,\"ec2\":$ec2,\"enc1\":$s1}\n")
+            if same { 0 } else { 3 }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            write_line("usage: gltf_oracle_cli [--dump-numeric|--dump-rt|--verify-draco] <file> [roundtrip_out]\n")
+            return 2
+        }
+        if args[0] == "--dump-numeric" && args.len() >= 2 {
+            return dump_numeric(args[1])
+        }
+        if args[0] == "--dump-rt" && args.len() >= 2 {
+            return dump_roundtrip_json(args[1])
+        }
+        if args[0] == "--verify-draco" && args.len() >= 2 {
+            return verify_draco(args[1])
+        }
+        let rt: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+        run_one(args[0], rt)
+    }
+}

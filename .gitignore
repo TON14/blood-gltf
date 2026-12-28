@@ -6,3 +6,9 @@
 *.exp
 *.o
 *.obj
+conformance-report.json
+__pycache__/
+*.pyc
+conformance/.cache/
+conformance/cgltf_ref/cgltf_dump
+node_modules/

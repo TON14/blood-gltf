@@ -1,6 +1,26 @@
 # gltf
 
-Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`) with built-in pure-Blood meshopt (`TON14/blood-meshopt`) and Draco (`TON14/blood-draco`) decoding, verified differentially against official Khronos conformance suites (**975** official files total), C++ `zeux/meshoptimizer v1.3`, and all **18** official Khronos Draco sample assets.
+[![CI](https://github.com/TON14/blood-gltf/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-gltf/actions/workflows/ci.yml)
+[![Conformance](https://github.com/TON14/blood-gltf/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-gltf/actions/workflows/conformance.yml)
+
+Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`) with built-in pure-Blood meshopt (`TON14/blood-meshopt`) and Draco (`TON14/blood-draco`) decoding, verified differentially against official Khronos conformance suites (**975** official files total), C `cgltf` numeric extraction, `numpy` Appendix C math, and all **18** official Khronos Draco sample assets.
+
+## Why CI & Conformance Exist
+
+- **CI (`.github/workflows/ci.yml`)** runs on every push and PR to `main` using the SHA256-verified Blood toolchain pinned in [`conformance/pinned-commits.json`](conformance/pinned-commits.json): `blood check`, `blood lint`, `blood test`, `blood test -k "property" --seeds 1000`, and a `wasm32-unknown-unknown --emit cdylib --release --opt z` zero-import smoke check (`conformance/wasm_smoke` + `conformance/check_wasm_imports.py`) to guarantee `blood-gltf` never acquires host/FFI imports.
+- **Conformance (`.github/workflows/conformance.yml`)** runs on manual dispatch, weekly schedule, and `v*` release tags (attaching `conformance-report.json` to releases). It fetches pinned Khronos/cgltf/validator commits into a temp cache and runs the full differential oracle, numeric parity, value-level round-trip idempotence, error-code parity, Draco decoding, hostile resource bombs, and structural fuzzing against the live repository sources.
+
+### Reproduce Conformance Locally
+
+```sh
+python3 conformance/run.py --fetch
+```
+
+Or pass pre-fetched local directories via `--samples-dir`, `--asset-gen-dir`, `--validator-test-dir`, `--validator-node-modules`, `--cgltf-dir`, and `--synthetic-dir` (see `python3 conformance/run.py --help`). For the WASM zero-import smoke build alone:
+
+```sh
+python3 conformance/run.py --wasm-smoke-only --wasm-out /tmp/gltf_smoke.wasm
+```
 
 ## Conformance & Verification (`v0.7.0`)
 
@@ -8,24 +28,46 @@ Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`
 |---|---|
 | `KhronosGroup/glTF-Asset-Generator` `Output/Positive` | **202 / 202 PASS** *(1 skipped by validator)* |
 | `KhronosGroup/glTF-Asset-Generator` `Output/Negative` | **14 / 14 PASS** *(2 skipped by validator)* |
-| `KhronosGroup/glTF-Sample-Assets` (**all 157 models**, all 16 variants + 24 bundled) | **377 / 377 PASS (0 FAIL)** |
+| `KhronosGroup/glTF-Sample-Assets` (**all 157 models**, all 16 variants + 24 bundled) | **377 / 377 PASS (0 FAIL)** *(meshopt sample models: 6 / 6)* |
 | Lossless round-trip (`encode_document` / `encode_glb_with_chunks`) → `gltf-validator` + structural digest diff | **377 / 377 PASS (0 semantic diffs)** |
-| `glTF-Meshopt*` end-to-end decompression (`resolve_all_buffers_with` vs `zeux/meshoptimizer v1.3`) | **86 / 86 bufferViews byte-exact** |
-| `KHR_draco_mesh_compression` (`glTF-Sample-Assets`, all **18** Draco models incl. `ABeautifulGame.glb`, `CarConcept.gltf`, `MorphPrimitivesTest.gltf`) | **18 / 18 PASS** (`validate_with_limits`, `validate_buffers`, `encode_document`, zero Draco remnants) |
-| `KhronosGroup/glTF-Validator` `test/base` (263 cases) | **258 / 263 PASS** *(0 false accepts; 5 documented strictness diffs below)* |
-| `KhronosGroup/glTF-Validator` `test/ext` (16 typed `KHR_*`, 89 cases) | **86 / 89 PASS** *(0 false accepts; 3 documented strictness diffs below)* |
-| `KhronosGroup/glTF-Validator` `test/ext` (other 6 exts incl. `KHR_animation_pointer`, 30 cases) | **29 / 30 PASS** *(0 false accepts; 1 documented strictness diff below)* |
+| `KHR_draco_mesh_compression` (`glTF-Sample-Assets`, all **18** Draco models incl. `ABeautifulGame.glb`, `CarConcept.gltf`, `MorphPrimitivesTest.gltf`) | **18 / 18 PASS (377 primitives decoded)** (`validate_with_limits`, `validate_buffers`, `encode_document`, zero Draco remnants) |
+| `glTF-Validator` `test/base` (263 cases) | **258 / 263 MATCH** *(0 false accepts; 5 documented strictness diffs below)* |
+| `glTF-Validator` `test/ext` (16 typed `KHR_*`, 89 cases) | **86 / 89 MATCH** *(0 false accepts; 3 documented strictness diffs below)* |
+| `glTF-Validator` `test/ext` (other 6 exts incl. `KHR_animation_pointer`, 30 cases) | **29 / 30 MATCH** *(0 false accepts; 1 documented strictness diff below)* |
+| Numeric parity (`conformance/judge/verify_numeric.py` vs `cgltf` + `numpy`) | **381 models, 0 FAIL** *(5 meshopt fallback skipped; 99,183 accessors, 23,078 uint arrays, 381 world mats, 196 skins, 3,265 anim channels, 268 tex transforms, 238 smooth normals/AABBs, 2 signed-norm clamps)* |
+| Deep value-level round-trip & idempotence (`verify_deep_roundtrip.py`) | **386 / 386 PASS** *(0 diffs, 0 non-idempotent)* |
+| Error-code parity vs `glTF-Validator` (`verify_deep_roundtrip.py`) | **164 exact, 130 both_ok, 9 known strict, 0 unexpected, 0 false_accept, 0 wrong_reason** *(79 codes unmapped in `CODE_MAP`, both reject)* |
+| Hostile resource bombs (`fuzz_and_bombs.py`) | **7 / 7 PASS** *(0 timeouts)* |
+| Structural fuzzing (`fuzz_and_bombs.py`, seed `20261227`) | **20,000 cases, 0 crashes** *(2,664 accepted, 17,336 rejected)* |
 | `blood test` (unit, Khronos, extensions, meshopt E2E, Draco E2E & negative controls, `KHR_animation_pointer`, mutation round-trip, `validate_buffers`, adversarial, property) | **64 / 64 PASS** (0 fail / skip / refuse) |
-| `blood test -k "property" --seeds 1000` | **1000 / 1000 PASS** |
+| `blood test -k "property" --seeds 1000` | **1,000 / 1,000 PASS** |
 | `blood check` & `blood lint` (`{"lexicon": true}`) | **0 errors, 0 findings** |
-| `wasm32-unknown-unknown --emit cdylib --opt z` (`parse` + `resolve_all_buffers_and_draco` + `validate_with_limits` + `validate_buffers` + `encode_document`) | **756,790 B (739.1 KiB), 0 imports** |
+| `wasm32-unknown-unknown --emit cdylib --release --opt z` (`conformance/wasm_smoke`: `parse`, `resolve_all_buffers_and_draco`, `validate_with_limits`, `validate_buffers`, `encode_document`) | **761,614 B (743.8 KiB) raw / 220,002 B (214.8 KiB) gzip -9, 0 imports** |
 | `wasm32-wasip1 --opt z` (`v0.6.0` baseline: `parse` + `resolve_all_buffers` + `world_matrices` + `encode_document` + `sample_vec3`) | **547,909 B (535.1 KB) raw / 159,909 B (156.2 KB) gzip** |
 
 ### Documented Strictness Differences vs `gltf-validator 2.0.0-dev.3.10` (9 of 382 cases, 0 false accepts)
 
-All 9 remaining diffs are cases where `blood-gltf` **rejects** inputs that `gltf-validator` only warns on or allows as forward-compat placeholders:
-- `test/base` (5): `accessor/unknown_type.gltf`, `buffer/data_uri.glb` (non-base64 `data:` URI), `buffer/valid_placeholder.glb` (non-zero buffer without `uri` or meshopt `fallback: true`), `glb/extra_data.glb` (trailing bytes past declared GLB length), `json/integer_written_as_float.gltf` (`1.0` where integer expected).
-- `test/ext` (4): `KHR_lights_punctual` (`directional_light_with_range.gltf`, `unknown_type.gltf`), `KHR_node_visibility` (`unexpected_extension.gltf` placed on `materials`), `KHR_animation_pointer` (`missing_extension_declaration.gltf` missing `KHR_animation_pointer` in `extensionsUsed`).
+Enumerated in [`conformance/judge/expected_strictness_diffs.json`](conformance/judge/expected_strictness_diffs.json). All 9 are cases where `blood-gltf` **rejects** inputs that `gltf-validator` only warns on or allows as forward-compat placeholders:
+
+| Suite | Case (relative to `glTF-Validator/test/`) | Error Kind | Reason |
+|---|---|---|---|
+| `test/base` | `base/data/accessor/unknown_type.gltf` | `InvalidValue` | Rejects unknown `accessor.type` instead of warning |
+| `test/base` | `base/data/buffer/data_uri.glb` | `InvalidBase64` | Rejects non-base64 `data:` URI header on buffer |
+| `test/base` | `base/data/buffer/valid_placeholder.glb` | `MissingField` | Rejects non-zero buffer without `uri` or meshopt `fallback: true` in GLB |
+| `test/base` | `base/data/glb/extra_data.glb` | `LengthMismatch` | Rejects trailing bytes past declared GLB header length |
+| `test/base` | `base/data/json/integer_written_as_float.gltf` | `InvalidJson` | Rejects float literal (e.g. `1.0`) where integer JSON token is expected |
+| `test/ext` (16 typed `KHR_*`) | `ext/KHR_lights_punctual/data/light/directional_light_with_range.gltf` | `InvalidValue` | Rejects `range` property on directional light |
+| `test/ext` (16 typed `KHR_*`) | `ext/KHR_lights_punctual/data/light/unknown_type.gltf` | `InvalidValue` | Rejects unknown `KHR_lights_punctual` light type |
+| `test/ext` (16 typed `KHR_*`) | `ext/KHR_node_visibility/data/node/unexpected_extension.gltf` | `InvalidValue` | Rejects `KHR_node_visibility` placed on `materials` |
+| `test/ext` (other 6 exts) | `ext/KHR_animation_pointer/data/animation/channel/target/missing_extension_declaration.gltf` | `UnsupportedExtension` | Rejects animation target path `'pointer'` without `KHR_animation_pointer` in `extensionsUsed` |
+
+### Scope & Known Limits
+
+- **Meshopt byte-exact reference:** `conformance/run.py` validates schema, loading, and round-trip of the 6 `glTF-Meshopt*` sample models; the earlier `v0.6.0` byte-exact decompression comparison (86 / 86 bufferViews vs C++ `zeux/meshoptimizer v1.3`) is not re-run by `conformance/run.py` because `meshoptimizer` is not cloned in CI.
+- **Validator error-code mapping:** All 382 `glTF-Validator` cases match (or are one of the 9 stricter rejections above) with 0 false accepts; 79 validator error codes are not yet mapped in `verify_deep_roundtrip.py`'s `CODE_MAP` (both `blood-gltf` and `gltf-validator` reject those cases).
+- **`cgltf` signed-norm clamping quirk:** Upstream `cgltf.h` omits `[-1.0, 1.0]` clamping for signed normalized `BYTE`/`SHORT` (`-128/127`, `-32768/32767`); `verify_numeric.py` clamps `cgltf`'s reference output per glTF 2.0 §3.6.2.1 and confirms `blood-gltf` clamps both (`norm_all_types.glb`).
+- **Asset-Generator skips:** `gltf-validator` itself rejects 1 `Output/Positive` and 2 `Output/Negative` fixtures, so those 3 are skipped by the differential suite.
+- **Blender parity:** `conformance/judge/blender_check.py` is optional (`--with-blender`) and not run in GitHub Actions.
 
 ### Release CLI Throughput (cold spawn + disk read + GLB parse + validate + deep extraction + `validate_buffers` + `validate_image_bytes`)
 
@@ -102,6 +144,7 @@ let w = gltf.sample_weights(times, weights, .Step, target_count, t_sec)?
 - `accessor.blood` — deduplicated single- & multi-buffer typed readers (`scalar`, `vec2/3/4`, `mat2/3/4`, `joints`, `indices`, `sparse`, normalized ints, `accessor_tight_elem_size`)
 - `scene.blood`, `animate.blood`, `geometry.blood` — `world_matrices`, `skin_matrices`, `mesh_bounds`, animation sampling, smooth normals, `transform_aabb`
 - `encode.blood` — validated serializer with typed `KHR_*` extension merging & unknown-key preservation
+- `conformance/` — pinned upstream manifest (`pinned-commits.json`), WASM zero-import smoke package & checker, `cgltf_dump.c`, and differential judge suite (`run.py`, `judge/*`)
 
 ## License
 

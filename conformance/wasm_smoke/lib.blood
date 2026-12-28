@@ -1,0 +1,12 @@
+namespace gltf_wasm_smoke
+
+@export("gltf_wasm_smoke")
+pub fn gltf_wasm_smoke(input: [u8]) -> u32 {
+    let limits = gltf.Limits.default()
+    let doc = gltf.parse(input, limits) catch { _ => return 1 }
+    let (doc2, bufs) = gltf.resolve_all_buffers_and_draco(move doc, [], limits) catch { _ => return 2 }
+    gltf.validate_with_limits(doc2, .None, limits) catch { _ => return 3 }
+    gltf.validate_buffers(doc2, bufs.view_of(), limits) catch { _ => return 4 }
+    let encoded = gltf.encode_document(doc2) catch { _ => return 5 }
+    encoded.len().to_u32()
+}

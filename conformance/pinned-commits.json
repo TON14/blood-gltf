@@ -1,0 +1,44 @@
+{
+  "blood": {
+    "repo": "anomalyco/blood",
+    "tag": "v0.0.25",
+    "version": "0.0.25",
+    "url": "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz",
+    "sha256": "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+  },
+  "upstreams": {
+    "glTF-Sample-Assets": {
+      "url": "https://github.com/KhronosGroup/glTF-Sample-Assets.git",
+      "commit": "6927e3f720516e33929f0361d564a2c075f4b3d2",
+      "sparse_paths": ["Models"],
+      "fetch": true
+    },
+    "glTF-Asset-Generator": {
+      "url": "https://github.com/KhronosGroup/glTF-Asset-Generator.git",
+      "commit": "3d99767e9a67fbfe109f0d298c1e8d909bcac9db",
+      "sparse_paths": ["Output"],
+      "fetch": true
+    },
+    "glTF-Validator": {
+      "url": "https://github.com/KhronosGroup/glTF-Validator.git",
+      "commit": "40a561dad1bfaee4f1adbcb3d0fb0718fdf6b200",
+      "sparse_paths": ["test"],
+      "npm_package": "gltf-validator",
+      "npm_version": "2.0.0-dev.3.10",
+      "fetch": true
+    },
+    "cgltf": {
+      "url": "https://github.com/jkuhlmann/cgltf.git",
+      "commit": "85cd62382dfea638278962690cf515023f33ed00",
+      "sparse_paths": ["cgltf.h"],
+      "fetch": true
+    },
+    "glTF": {
+      "url": "https://github.com/KhronosGroup/glTF.git",
+      "commit": "748284ce8a88a147e7369ac404963d561a80b44f",
+      "sparse_paths": [],
+      "fetch": false,
+      "note": "Specification reference only; not cloned during conformance runs."
+    }
+  }
+}
