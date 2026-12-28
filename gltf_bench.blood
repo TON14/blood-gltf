@@ -60,7 +60,7 @@ priv fn bench_build_glb(vert_count: u64, node_count: u64) -> Vec<u8> {
     let idx_off = uv_off + uv_bytes
     j.push_str("{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_bytes},\"target\":34963}],\"buffers\":[{\"byteLength\":${bin_len}}]}")
     let json_bytes = j.into_vec()
-    encode_glb(json_bytes.view_of(), bin.view_of(), Limits.default()) catch { Error { .. } => [] }
+    encode_glb(json_bytes.view_of(), bin.view_of(), Limits.default()) catch { Error { .. } => { assert false; return [] } }
 }
 
 pub fn bench_parse_validate_glb_30k(mut b: std.perf.Bencher) -> u64 {
@@ -69,65 +69,64 @@ pub fn bench_parse_validate_glb_30k(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(glb.len())
     let chk = 0u64
     while b.step() {
-        let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
-        chk = doc.nodes.len() ^ (doc.accessors.len() << 8) ^ (bin.len() << 16)
+        let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
+        chk = (doc.nodes.len() ^ (doc.accessors.len() << 8) ^ (bin.len() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_accessor_vec3_30k(mut b: std.perf.Bencher) -> u64 {
     let glb = bench_build_glb(30000, 4)
     let limits = Limits.default()
-    let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
-    let bufs = resolve_all_buffers(doc, bin.view_of(), limits) catch { Error { .. } => return 0 }
+    let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
+    let bufs = resolve_all_buffers(doc, bin.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
     b.set_bytes_per_iter(30000 * 12)
     let chk = 0u64
     while b.step() {
-        let pts = accessor_vec3_in(doc, bufs.view_of(), 0, limits) catch { Error { .. } => return 0 }
-        chk = pts.len() ^ std.f32.to_bits(pts[pts.len() - 1][2]).to_u64()
+        let pts = accessor_vec3_in(doc, bufs.view_of(), 0, limits) catch { Error { .. } => { assert false; return 0 } }
+        chk = (pts.len() ^ std.f32.to_bits(pts[pts.len() - 1][2]).to_u64()).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_mesh_bounds_30k(mut b: std.perf.Bencher) -> u64 {
     let glb = bench_build_glb(30000, 4)
     let limits = Limits.default()
-    let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
-    let bufs = resolve_all_buffers(doc, bin.view_of(), limits) catch { Error { .. } => return 0 }
+    let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
+    let bufs = resolve_all_buffers(doc, bin.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
     b.set_bytes_per_iter(30000 * 12)
     let chk = 0u64
     while b.step() {
-        let res = mesh_bounds(doc, bufs.view_of(), 0, limits) catch { Error { .. } => return 0 }
-        if res is .Some((lo, hi)) {
-            chk = std.f32.to_bits(lo[0]).to_u64() ^ (std.f32.to_bits(hi[2]).to_u64() << 16)
-        }
+        let res = mesh_bounds(doc, bufs.view_of(), 0, limits) catch { Error { .. } => { assert false; return 0 } }
+        let .Some((lo, hi)) = res else { assert false; return 0 }
+        chk = (std.f32.to_bits(lo[0]).to_u64() ^ (std.f32.to_bits(hi[2]).to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_world_matrices_256(mut b: std.perf.Bencher) -> u64 {
     let glb = bench_build_glb(300, 256)
     let limits = Limits.default()
-    let (doc, _bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+    let (doc, _bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
     b.set_bytes_per_iter(256 * 128)
     let chk = 0u64
     while b.step() {
-        let ws = world_matrices(doc) catch { Error { .. } => return 0 }
-        chk = ws.len() ^ std.f64.to_bits(ws[ws.len() - 1][12])
+        let ws = world_matrices(doc) catch { Error { .. } => { assert false; return 0 } }
+        chk = (ws.len() ^ std.f64.to_bits(ws[ws.len() - 1][12])).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_encode_document_64(mut b: std.perf.Bencher) -> u64 {
     let glb = bench_build_glb(300, 64)
     let limits = Limits.default()
-    let (doc, _bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+    let (doc, _bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => { assert false; return 0 } }
     let encoded0 = encode_document(doc) catch { Error { .. } => return 0 }
     b.set_bytes_per_iter(encoded0.len())
     let chk = 0u64
     while b.step() {
-        let out = encode_document(doc) catch { Error { .. } => return 0 }
-        chk = out.len() ^ out[out.len() - 1].to_u64()
+        let out = encode_document(doc) catch { Error { .. } => { assert false; return 0 } }
+        chk = (out.len() ^ out[out.len() - 1].to_u64()).black_box()
     }
-    chk.black_box()
+    chk
 }
