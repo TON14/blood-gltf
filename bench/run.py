@@ -6,7 +6,7 @@ Compares blood-gltf (pure Blood, caps: [], zero FFI, zero unsafe, std.simd + std
   - Pure-Rust `gltf` crate (--release AND RUSTFLAGS='-C overflow-checks=yes', when cargo/network available)
   - Blood WASM (wasm32-unknown-unknown --emit cdylib --release --opt z, 0 imports, raw/gzip size + V8 warm ms)
 
-Also measures incremental `blood check` time on a single-file touch.
+  - Pure-Blood warm in-process benchmark (`blood-gltf` vs C `cgltf` -O3, pure-Rust `gltf` crate, and Blood WASM V8)
 Verifies identical structural digest (nodes ^ meshes<<12 ^ accessors<<24 ^ materials<<36) across every impl.
 """
 from __future__ import annotations
@@ -29,7 +29,7 @@ PINNED_PATH = REPO_ROOT / "conformance" / "pinned-commits.json"
 WASM_CHECK = REPO_ROOT / "conformance" / "check_wasm_imports.py"
 
 IGNORE_PATTERNS = (
-    ".git", "conformance", "bench", ".github", ".blood", ".blood*",
+    ".git", "conformance", "bench", "testdata", ".github", ".blood", ".blood*",
     "build", "__pycache__", "*.pyc", "*.o", "*.a", "*.wasm",
     "conformance-report.json", "benchmark-report.json", "target",
 )
@@ -50,23 +50,52 @@ def run_json(cmd: list[str], cwd: Path | None = None) -> dict:
 
 
 def ensure_cgltf(cgltf_dir: Path, pinned: dict) -> None:
-    if (cgltf_dir / "cgltf.h").is_file():
-        return
     spec = pinned["upstreams"]["cgltf"]
+    expected = spec["commit"]
+    if (cgltf_dir / ".git").exists():
+        r = subprocess.run(["git", "-C", str(cgltf_dir), "rev-parse", "HEAD"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip() == expected and (cgltf_dir / "cgltf.h").is_file():
+            return
+    if cgltf_dir.exists():
+        shutil.rmtree(cgltf_dir)
     cgltf_dir.mkdir(parents=True, exist_ok=True)
     for cmd in [
         ["git", "init", str(cgltf_dir)],
         ["git", "-C", str(cgltf_dir), "remote", "add", "origin", spec["url"]],
         ["git", "-C", str(cgltf_dir), "sparse-checkout", "set", "--no-cone", "/cgltf.h"],
-        ["git", "-C", str(cgltf_dir), "fetch", "--depth", "1", "--filter=blob:none", "origin", spec["commit"]],
+        ["git", "-C", str(cgltf_dir), "fetch", "--depth", "1", "--filter=blob:none", "origin", expected],
         ["git", "-C", str(cgltf_dir), "checkout", "--detach", "FETCH_HEAD"],
     ]:
         subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
+def ensure_sample_models(samples_dir: Path, pinned: dict) -> None:
+    spec = pinned["upstreams"]["glTF-Sample-Assets"]
+    expected = spec["commit"]
+    sparse = [f"/Models/{rel.split('/')[0]}/{rel.split('/')[1]}/" for _, rel in BENCH_MODELS]
+    if (samples_dir / ".git").exists():
+        r = subprocess.run(["git", "-C", str(samples_dir), "rev-parse", "HEAD"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip() == expected and all((samples_dir / "Models" / rel).is_file() for _, rel in BENCH_MODELS):
+            return
+    if samples_dir.exists():
+        shutil.rmtree(samples_dir)
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    for cmd in [
+        ["git", "init", str(samples_dir)],
+        ["git", "-C", str(samples_dir), "remote", "add", "origin", spec["url"]],
+        ["git", "-C", str(samples_dir), "sparse-checkout", "set", "--no-cone", *sparse],
+        ["git", "-C", str(samples_dir), "fetch", "--depth", "1", "--filter=blob:none", "origin", expected],
+        ["git", "-C", str(samples_dir), "checkout", "--detach", "FETCH_HEAD"],
+    ]:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
 def build_cgltf_bench(cgltf_dir: Path, out_bin: Path) -> None:
+    flags = ["-O3", "-std=c++17", f"-I{cgltf_dir}"]
+    if platform.machine() in ("x86_64", "AMD64"):
+        flags.append("-march=x86-64-v3")
     subprocess.run(
-        ["g++", "-O3", "-march=x86-64-v3", "-std=c++17", f"-I{cgltf_dir}", str(SCRIPT_DIR / "cgltf_bench.cpp"), "-o", str(out_bin)],
+        ["g++", *flags, str(SCRIPT_DIR / "cgltf_bench.cpp"), "-o", str(out_bin)],
         check=True,
     )
 
@@ -77,6 +106,7 @@ def build_blood_bench_cli(ws: Path) -> Path:
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
     (ws / "workspace.blood").write_text('Workspace { members: ["gltf", "app"] }\n')
+    subprocess.run(["blood", "pkg", "fetch"], cwd=ws, check=True)
     out_bin = ws / "gltf_bench_cli"
     subprocess.run(["blood", "build", "--release", "-o", str(out_bin)], cwd=ws / "app", check=True)
     return out_bin
@@ -90,6 +120,7 @@ def build_wasm_bench(ws: Path) -> tuple[Path, dict]:
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", wasm_ws / "package.lock")
     (wasm_ws / "workspace.blood").write_text('Workspace { members: ["gltf", "wasm_bench"] }\n')
+    subprocess.run(["blood", "pkg", "fetch"], cwd=wasm_ws, check=True)
     out_wasm = wasm_ws / "gltf_bench.wasm"
     subprocess.run(
         ["blood", "build", "gltf_wasm_bench", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "z", "-o", str(out_wasm)],
@@ -144,6 +175,11 @@ def main() -> int:
     samples_dir = args.samples_dir.resolve() if args.samples_dir else (args.cache_dir.resolve() / "glTF-Sample-Assets")
     if args.fetch:
         ensure_cgltf(cgltf_dir, pinned)
+        if not args.samples_dir:
+            ensure_sample_models(samples_dir, pinned)
+    if args.warmup < 0 or args.iters < 1:
+        print("error: --warmup must be >= 0 and --iters must be >= 1", file=sys.stderr)
+        return 2
     if not (cgltf_dir / "cgltf.h").is_file():
         print("error: pass --fetch or --cgltf-dir", file=sys.stderr)
         return 2
@@ -178,9 +214,13 @@ def main() -> int:
                 try:
                     r = run_json(cmd)
                 except subprocess.CalledProcessError as e:
-                    print(f"note: {impl_name} skipped on {name}: rc={e.returncode}", file=sys.stderr)
-                    continue
-                digests[impl_name] = r["digest"]
+                    # Only external rust_gltf rival is permitted to fail on unsupported extensions (e.g., Draco/KTX2).
+                    if impl_name.startswith("rust_gltf_"):
+                        print(f"note: {impl_name} unsupported/failed on {name}: rc={e.returncode}", file=sys.stderr)
+                        continue
+                    raise
+                d_str = str(r["digest"])
+                digests[impl_name] = d_str
                 results.append({
                     "case": name,
                     "impl": impl_name,
@@ -189,10 +229,12 @@ def main() -> int:
                     "throughput_mb_s": round(r["throughput_mb_s"], 2),
                     "peak_rss_kb": r.get("peak_rss_kb"),
                     "in_bytes": r["in_bytes"],
-                    "digest": r["digest"],
+                    "digest": d_str,
                 })
             if len(set(digests.values())) > 1:
                 raise RuntimeError(f"Digest mismatch on {name}: {digests}")
+        if not results:
+            raise RuntimeError("0 benchmark models found; pass --fetch or --samples-dir")
 
         report = {
             "schema": "blood-bench-v1",

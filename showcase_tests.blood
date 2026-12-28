@@ -103,6 +103,23 @@ test "coverage: sample_quat, sample_weights, and validate_animation_timestamps" 
         false
     } catch { Error { kind, .. } => kind == .OutOfBounds }
     assert oob_anim
+
+    // Non-increasing timestamps [1.0, 0.5] must fail with InvalidValue
+    let wn = std.bytes.Writer.new()
+    wn.push_u32_le(std.f32.to_bits(1.0f32))
+    wn.push_u32_le(std.f32.to_bits(0.5f32))
+    wn.push_u32_le(std.f32.to_bits(0.0f32))
+    wn.push_u32_le(std.f32.to_bits(0.0f32))
+    wn.push_u32_le(std.f32.to_bits(0.0f32))
+    wn.push_u32_le(std.f32.to_bits(1.0f32))
+    wn.push_u32_le(std.f32.to_bits(0.0f32))
+    wn.push_u32_le(std.f32.to_bits(0.0f32))
+    let (doc_n, bufs_n) = make_doc_with_raw_buf(json, wn.into_vec())?
+    let non_inc = try {
+        validate_animation_timestamps(doc_n, bufs_n.view_of(), 0, Limits.default())?
+        false
+    } catch { Error { kind, .. } => kind == .InvalidValue }
+    assert non_inc
 }
 
 test "coverage: resolve_image_with via ResourceLoader, data URI, and bufferView" {
@@ -180,13 +197,15 @@ test "SIMD accessor readers and zero-alloc mesh_bounds match scalar reference" {
         fill_vec4_f32_tight(b4.view_of(), 0, count, mut o4_v)
         for i in 0..count {
             assert o4_v[i][0] == read_f32_le(b4.view_of(), i * 16)
+            assert o4_v[i][1] == read_f32_le(b4.view_of(), i * 16 + 4)
+            assert o4_v[i][2] == read_f32_le(b4.view_of(), i * 16 + 8)
             assert o4_v[i][3] == read_f32_le(b4.view_of(), i * 16 + 12)
         }
     }
 
-    // Explicit NaN, +Inf, and -Inf rejection in EVERY SIMD lane (0, 1, 2, 3) and component (x, y, z)
+    // Explicit NaN, +Inf, and -Inf rejection across vertex 0 (prologue), SIMD lanes 1..4, and vertex 5 (tail)
     let bad_bits: [u32; 3] = [0x7fc00000u32, 0x7f800000u32, 0xff800000u32]
-    for lane in 1..5u64 {
+    for lane in 0..6u64 {
         for comp in 0..3u64 {
             for bb in bad_bits {
                 let wb = std.bytes.Writer.new()
@@ -306,7 +325,7 @@ test "property: GLB 2.0, data URIs, URI sanitizer, and SecureMap duplicate-key c
     }
 }
 
-test "SecureMap large JSON object (> 8 keys) rejects duplicate keys without HashDoS" {
+test "SecureMap large JSON object (> 8 keys) rejects duplicate keys at root and nested" {
     let jb = std.bytes.Bytes.new()
     jb.push_str("{\"asset\":{\"version\":\"2.0\"},\"extras\":{")
     for i in 0..32u64 {
@@ -331,6 +350,17 @@ test "SecureMap large JSON object (> 8 keys) rejects duplicate keys without Hash
         Error { kind, .. } => kind == .DuplicateKey,
     }
     assert dup_rejected
+
+    // Root object > 8 keys (exercises check_unique_keys 8->9 spill boundary)
+    let jr = std.bytes.Bytes.new()
+    jr.push_str("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[],\"nodes\":[],\"meshes\":[],\"buffers\":[],\"bufferViews\":[],\"accessors\":[],\"materials\":[],\"textures\":[],\"asset\":{\"version\":\"2.0\"}}")
+    let root_dup = try {
+        let _ = parse(jr.view_of(), Limits.default())?
+        false
+    } catch {
+        Error { kind, .. } => kind == .DuplicateKey,
+    }
+    assert root_dup
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -481,25 +511,55 @@ test "model check: Document mutation encode/parse/validate/encode idempotence ac
     let _ = sp.explore(verify.ExploreOptions { name: "gltf_roundtrip", max_states: .Some(128), max_depth: .None, deadlock: false })
 }
 
-test "coverage: parallel Draco entry points match sequential on non-Draco GLB" {
-    let glb_bytes = encode_glb(std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}}"), [], Limits.default())?
+test "coverage: parallel Draco decompression matches sequential across 2 unique bufferViews" {
+    let d0 = gd_build_seq_tri_f32(0u64, draco.DT_FLOAT32, 3u8, false)
+    let d1 = gd_build_seq_tri_f32(0u64, draco.DT_FLOAT32, 3u8, false)
+    let l0 = d0.len()
+    let l1 = d1.len()
+    let bin: Vec<u8> = []
+    for b in d0 { bin.push(b) }
+    for b in d1 { bin.push(b) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_draco_mesh_compression\"],\"buffers\":[{\"byteLength\":${l0 + l1}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${l0}},{\"buffer\":0,\"byteOffset\":${l0},\"byteLength\":${l1}}],\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":0}}}},{\"attributes\":{\"POSITION\":2},\"indices\":3,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":1,\"attributes\":{\"POSITION\":0}}}}]}]}"
+    let glb_bytes = encode_glb(std.bytes.of_str(json), bin.view_of(), Limits.default())?
     let limits = Limits.default()
-    let (doc_s, _bin_s) = parse_glb_document(glb_bytes.view_of(), limits)?
-    let (doc_s2, bufs_s) = resolve_all_buffers_and_draco(move doc_s, [], limits)?
 
-    let (doc_p, _bin_p) = parse_glb_document(glb_bytes.view_of(), limits)?
+    let (doc_s, bin_s) = parse_glb_document(glb_bytes.view_of(), limits)?
+    let (doc_s2, bufs_s) = resolve_all_buffers_and_draco(move doc_s, bin_s.view_of(), limits)?
+
+    let (doc_p, bin_p) = parse_glb_document(glb_bytes.view_of(), limits)?
     let (doc_p2, bufs_p) = provide { std.tasks.PoolTasks } {
-        resolve_all_buffers_and_draco_par(move doc_p, [], limits)?
+        resolve_all_buffers_and_draco_par(move doc_p, bin_p.view_of(), limits)?
     }
     assert doc_p2.buffers.len() == doc_s2.buffers.len()
+    assert doc_p2.buffer_views.len() == doc_s2.buffer_views.len()
     assert bufs_p.len() == bufs_s.len()
-
-    let (doc_w, _bin_w) = parse_glb_document(glb_bytes.view_of(), limits)?
-    let (doc_w2, bufs_w) = provide { std.tasks.PoolTasks, ShowcaseMemLoader } {
-        resolve_all_buffers_and_draco_with_par(move doc_w, [], limits)?
+    for i in 0..bufs_s.len() {
+        assert bufs_p[i].view_of() == bufs_s[i].view_of()
     }
-    assert doc_w2.buffers.len() == doc_s2.buffers.len()
+
+    let (doc_w, bin_w) = parse_glb_document(glb_bytes.view_of(), limits)?
+    let (doc_w2, bufs_w) = provide { std.tasks.PoolTasks, ShowcaseMemLoader } {
+        resolve_all_buffers_and_draco_with_par(move doc_w, bin_w.view_of(), limits)?
+    }
     assert bufs_w.len() == bufs_s.len()
+    for i in 0..bufs_s.len() {
+        assert bufs_w[i].view_of() == bufs_s[i].view_of()
+    }
+
+    // Verify overlapping Draco bufferViews exceeding max_bin_bytes fail loudly instead of Kx amplification
+    let ov_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_draco_mesh_compression\"],\"buffers\":[{\"byteLength\":${l0}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${l0}},{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${l0}}],\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,-1,0],\"max\":[2.5,3,4]},{\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,-1,0],\"max\":[2.5,3,4]},{\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":0}}}},{\"attributes\":{\"POSITION\":2},\"indices\":3,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":1,\"attributes\":{\"POSITION\":0}}}}]}]}"
+    let ov_glb = encode_glb(std.bytes.of_str(ov_json), d0.view_of(), limits)?
+    let tight = Limits { max_bin_bytes: l0 + 8, ..Limits.default() }
+    let (doc_t, bin_t) = parse_glb_document(ov_glb.view_of(), tight)?
+    let amp_err = try {
+        let _ = provide { std.tasks.PoolTasks } {
+            resolve_all_buffers_and_draco_par(move doc_t, bin_t.view_of(), tight)?
+        }
+        false
+    } catch {
+        Error { kind, .. } => kind == .LimitExceeded,
+    }
+    assert amp_err
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)

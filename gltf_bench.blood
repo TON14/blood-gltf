@@ -12,15 +12,11 @@ priv fn bench_build_glb(vert_count: u64, node_count: u64) -> Vec<u8> {
     let bin_len = pos_bytes + nrm_bytes + uv_bytes + idx_bytes
 
     let w = std.bytes.Writer.with_capacity(bin_len)
-    let lo_x: f32 = 0.0
-    let hi_x: f32 = 0.0
     for i in 0..vert_count {
         let fi = i.to_f32()
         let x = (i % 64).to_f32() * 0.1
         let y = ((i / 64) % 64).to_f32() * 0.1
         let z = (i / 4096).to_f32() * 0.1 + fi * 0.0001
-        if i == 0 || x < lo_x { lo_x = x }
-        if i == 0 || x > hi_x { hi_x = x }
         w.push_u32_le(std.f32.to_bits(x))
         w.push_u32_le(std.f32.to_bits(y))
         w.push_u32_le(std.f32.to_bits(z))

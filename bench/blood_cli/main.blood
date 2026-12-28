@@ -14,6 +14,10 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         let path = args[0]
         let warmup = std.num.parse_u64(args[1])?
         let iters = std.num.parse_u64(args[2])?
+        if iters == 0 {
+            std.sys.Stdio.eprintln("iters must be >= 1")
+            return 2
+        }
         let bytes = std.sys.Fs.read(path)?
         let limits = gltf.Limits.default()
 
@@ -34,15 +38,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 ^ (doc.meshes.len() << 12)
                 ^ (doc.accessors.len() << 24)
                 ^ (doc.materials.len() << 36)
+            let _ = digest.black_box()
             times_ns.push(t1 - t0)
         }
-        let _ = digest.black_box()
         bench_sort(mut times_ns)
         let med_ns = times_ns[iters / 2]
         let p95_ns = times_ns[((iters - 1) * 95) / 100]
         let med_ms = med_ns.to_f64() / 1000000.0
         let p95_ms = p95_ns.to_f64() / 1000000.0
-        let mb_s = (bytes.len().to_f64() / 1048576.0) / (med_ms / 1000.0)
+        let mb_s = if med_ms > 0.0 { (bytes.len().to_f64() / 1048576.0) / (med_ms / 1000.0) } else { 0.0 }
         let in_b = bytes.len()
         std.sys.Stdio.write_out("{\"median_ms\":$med_ms,\"p95_ms\":$p95_ms,\"throughput_mb_s\":$mb_s,\"in_bytes\":$in_b,\"digest\":$digest}\n")?
         0

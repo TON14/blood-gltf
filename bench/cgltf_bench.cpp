@@ -13,12 +13,13 @@
 static std::vector<unsigned char> read_file(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(2); }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fprintf(stderr, "fseek failed %s\n", path); fclose(f); exit(2); }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fprintf(stderr, "ftell failed %s\n", path); fclose(f); exit(2); }
+    if (fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "fseek failed %s\n", path); fclose(f); exit(2); }
     std::vector<unsigned char> buf((size_t)sz);
     if (sz > 0 && fread(buf.data(), 1, (size_t)sz, f) != (size_t)sz) {
-        fprintf(stderr, "short read %s\n", path); exit(2);
+        fprintf(stderr, "short read %s\n", path); fclose(f); exit(2);
     }
     fclose(f);
     return buf;
@@ -26,7 +27,8 @@ static std::vector<unsigned char> read_file(const char* path) {
 
 static double percentile(std::vector<double>& v, double p) {
     std::sort(v.begin(), v.end());
-    size_t idx = (size_t)(p * (double)(v.size() - 1));
+    if (v.empty()) return 0.0;
+    size_t idx = (p == 0.50) ? (v.size() / 2) : (size_t)(p * (double)(v.size() - 1));
     return v[idx];
 }
 
@@ -36,8 +38,16 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* path = argv[1];
-    int warmup = atoi(argv[2]);
-    int iters = atoi(argv[3]);
+    char* endw = nullptr;
+    char* endi = nullptr;
+    long warmup_l = strtol(argv[2], &endw, 10);
+    long iters_l = strtol(argv[3], &endi, 10);
+    if (!endw || *endw != '\0' || !endi || *endi != '\0' || warmup_l < 0 || iters_l < 1 || iters_l > 1000000) {
+        fprintf(stderr, "invalid warmup/iters\n");
+        return 2;
+    }
+    int warmup = (int)warmup_l;
+    int iters = (int)iters_l;
     std::vector<unsigned char> bytes = read_file(path);
 
     auto run_once = [&](uint64_t& digest) -> int {

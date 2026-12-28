@@ -11,6 +11,10 @@ fn main() {
     let bytes = fs::read(&args[1]).expect("read glb");
     let warmup: usize = args[2].parse().expect("warmup");
     let iters: usize = args[3].parse().expect("iters");
+    if iters == 0 {
+        eprintln!("iters must be >= 1");
+        std::process::exit(2);
+    }
 
     let run_once = || -> u64 {
         let glb = gltf::Glb::from_slice(&bytes).expect("glb");

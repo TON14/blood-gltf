@@ -43,8 +43,10 @@ fn require_finite(v: f64, msg: str, offset: u64) fails { Error } {
     }
 }
 
-// Deterministic per-cursor SipHash-2-4 key (pure, caps: []): mixes document offset & magic constants
-// so untrusted JSON objects cannot trigger unseeded quadratic hash collisions.
+// Deterministic SipHash-2-4 key mixed with the object's JSON byte offset.
+// Note: under `caps: []` there is no ambient CSPRNG, so this key is deterministic and NOT
+// cryptographically secret against an attacker who precomputes collisions for a known offset.
+// It uses `std.SecureMap` to avoid the unseeded default map hash while preserving `caps: []`.
 priv fn key_set_sip_key(offset: u64) -> std.crypto.SipKey {
     let a = offset ^ 0x6a09e667f3bcc908u64
     let b = (offset.wrapping_mul(0x9e3779b97f4a7c15u64)) ^ 0xbb67ae8584caa73bu64
@@ -59,7 +61,7 @@ priv fn key_set_sip_key(offset: u64) -> std.crypto.SipKey {
 
 // Reject duplicate keys in a JSON object (RFC 8259 / glTF 2.0 validator rule).
 // Fast path: inline Vec scan for <= 8 keys (zero hash table overhead).
-// Large-object path: spills to pure SipHash-2-4 std.SecureMap to prevent HashDoS.
+// Large-object path: spills to SipHash-2-4 std.SecureMap (deterministic key under caps: []).
 fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
     let small: Vec<str> = []
     let use_map = false

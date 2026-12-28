@@ -1,6 +1,6 @@
 // Kernel: fill_vec2_f32_tight, fill_vec3_f32_tight, fill_vec4_f32_tight, and mesh_bounds_vec3_f32_simd use std.simd.f32x4/f32x8 unrolled vector loads and min/max reductions without per-component enum dispatch or temporary Vec allocation.
 // Reference: accessor.blood#fill_vec3_f32
-// Test: gltf_tests.blood#SIMD accessor readers and zero-alloc mesh_bounds match scalar reference
+// Test: showcase_tests.blood#SIMD accessor readers and zero-alloc mesh_bounds match scalar reference
 namespace gltf
 
 priv fn fill_vec2_f32_tight(buf: [u8], base: u64, count: u64, mut out: Vec<[f32; 2]>) {
