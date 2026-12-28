@@ -602,3 +602,48 @@ test "zero-copy parse_glb_view and parse_glb_document_view match owning parse" {
     assert doc_v.asset.version == doc_o.asset.version
     assert b_v == b_o.view_of()
 }
+
+test "estimate_obj_array_cap rejects unseparated bomb arrays and caps dense empty objects" {
+    let limits = Limits.default()
+    // Crafted 32.8 KiB materials array missing commas: [{}{}{}...] must return 0 and reject cleanly.
+    let no_comma = std.bytes.Bytes.new()
+    no_comma.push_str("{\"asset\":{\"version\":\"2.0\"},\"materials\":")
+    let arr_at = no_comma.len()
+    no_comma.push_str("[")
+    for _ in 0..16400u64 {
+        no_comma.push_str("{}")
+    }
+    no_comma.push_str("]}")
+    assert estimate_obj_array_cap(no_comma.view_of(), arr_at, limits, 16384, 64) == 0
+    let rejected = try {
+        let _ = parse(no_comma.view_of(), limits)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidJson,
+    }
+    assert rejected
+
+    // Crafted ~32.8 KiB valid comma-separated empty objects: [{},{},...] caps prealloc by arr_bytes/64.
+    let with_comma = std.bytes.Bytes.new()
+    with_comma.push_str("{\"asset\":{\"version\":\"2.0\"},\"materials\":")
+    let wc_at = with_comma.len()
+    with_comma.push_str("[")
+    for i in 0..10930u64 {
+        if i > 0 { with_comma.push_str(",") }
+        with_comma.push_str("{}")
+    }
+    with_comma.push_str("]}")
+    let cap = estimate_obj_array_cap(with_comma.view_of(), wc_at, limits, 16384, 64)
+    assert cap > 0 && cap <= 520
+
+    // Unclosed array hitting EOF must return 0.
+    let unclosed = std.bytes.Bytes.new()
+    unclosed.push_str("{\"asset\":{\"version\":\"2.0\"},\"materials\":")
+    let uc_at = unclosed.len()
+    unclosed.push_str("[")
+    for i in 0..6000u64 {
+        if i > 0 { unclosed.push_str(",") }
+        unclosed.push_str("{}")
+    }
+    assert estimate_obj_array_cap(unclosed.view_of(), uc_at, limits, 16384, 64) == 0
+}

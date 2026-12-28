@@ -942,7 +942,7 @@ fn pull_meshopt_obj(mut ep: std.json.Pull, raw: [u8], limits: Limits) -> Meshopt
 fn pull_buffer_views(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<BufferView> fails { Error } {
     let arr_off = p.offset()
     pull_enter_arr(mut p)?
-    let out: Vec<BufferView> = Vec.with_capacity<BufferView>(estimate_obj_array_cap(src, arr_off, limits, 65536))
+    let out: Vec<BufferView> = Vec.with_capacity<BufferView>(estimate_obj_array_cap(src, arr_off, limits, 65536, 32))
     loop {
         let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
         if next is .None { break }
@@ -1134,7 +1134,7 @@ fn pull_sparse(mut p: std.json.Pull, src: [u8], limits: Limits) -> Sparse fails 
 fn pull_accessors(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Accessor> fails { Error } {
     let arr_off = p.offset()
     pull_enter_arr(mut p)?
-    let out: Vec<Accessor> = Vec.with_capacity<Accessor>(estimate_obj_array_cap(src, arr_off, limits, 65536))
+    let out: Vec<Accessor> = Vec.with_capacity<Accessor>(estimate_obj_array_cap(src, arr_off, limits, 65536, 32))
     loop {
         let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
         if next is .None { break }
@@ -1337,7 +1337,7 @@ fn pull_images(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Image> fa
 fn pull_textures(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Texture> fails { Error } {
     let arr_off = p.offset()
     pull_enter_arr(mut p)?
-    let out: Vec<Texture> = Vec.with_capacity<Texture>(estimate_obj_array_cap(src, arr_off, limits, 65536))
+    let out: Vec<Texture> = Vec.with_capacity<Texture>(estimate_obj_array_cap(src, arr_off, limits, 65536, 16))
     loop {
         let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
         if next is .None { break }
@@ -1500,7 +1500,7 @@ fn pull_pbr_metallic_roughness(mut p: std.json.Pull, src: [u8], limits: Limits) 
 fn pull_materials(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Material> fails { Error } {
     let arr_off = p.offset()
     pull_enter_arr(mut p)?
-    let out: Vec<Material> = Vec.with_capacity<Material>(estimate_obj_array_cap(src, arr_off, limits, 16384))
+    let out: Vec<Material> = Vec.with_capacity<Material>(estimate_obj_array_cap(src, arr_off, limits, 16384, 64))
     loop {
         let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
         if next is .None { break }
@@ -2079,7 +2079,7 @@ fn pull_attr_map(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Attribu
 fn pull_meshes(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Mesh> fails { Error } {
     let arr_off = p.offset()
     pull_enter_arr(mut p)?
-    let out: Vec<Mesh> = Vec.with_capacity<Mesh>(estimate_obj_array_cap(src, arr_off, limits, 65536))
+    let out: Vec<Mesh> = Vec.with_capacity<Mesh>(estimate_obj_array_cap(src, arr_off, limits, 65536, 32))
     loop {
         let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
         if next is .None { break }
@@ -2317,7 +2317,7 @@ fn pull_meshes(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Mesh> fai
 fn pull_nodes(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Node> fails { Error } {
     let arr_off = p.offset()
     pull_enter_arr(mut p)?
-    let out: Vec<Node> = Vec.with_capacity<Node>(estimate_obj_array_cap(src, arr_off, limits, 65536))
+    let out: Vec<Node> = Vec.with_capacity<Node>(estimate_obj_array_cap(src, arr_off, limits, 65536, 32))
     loop {
         let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
         if next is .None { break }

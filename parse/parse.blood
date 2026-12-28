@@ -93,7 +93,9 @@ fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
 
 @cold
 fn check_unique_keys_at(src: [u8], obj_start: u64, limits: Limits) fails { Error } {
-    check_unique_keys(std.json.Cursor.new(src[obj_start..src.len()]), limits)?
+    check_unique_keys(std.json.Cursor.new(src[obj_start..src.len()]), limits) catch {
+        Error { kind, message, offset } => fail Error.new(kind, message, offset + obj_start),
+    }
 }
 
 fn check_unique_keys_deep(c: std.json.Cursor, limits: Limits, depth: u64) fails { Error } {
@@ -216,25 +218,11 @@ fn key_is(key_raw: [u8], want: str) -> bool {
     std.json.key_eq(key_raw, want)
 }
 
+@inline
 fn unescape_key_raw(key_raw: [u8], off: u64) -> str fails { Error } {
-    let has_esc = for i in 0..key_raw.len() {
-        if key_raw[i] == '\\' {
-            break true
-        }
-    } else {
-        false
+    std.json.key_str(key_raw) catch {
+        b => fail Error.new(.InvalidJson, b.format(), off + b.offset()),
     }
-    if !has_esc {
-        return std.text.from_utf8_slice(key_raw) catch {
-            std.Malformed { at } => fail Error.new(.InvalidUtf8, "invalid UTF-8 in JSON key", off + at),
-        }
-    }
-    let buf = std.bytes.Bytes.with_capacity(key_raw.len() + 2)
-    buf.push_byte('"')
-    buf.push_bytes(key_raw)
-    buf.push_byte('"')
-    let at: u64 = 0
-    std.json.get_str(buf.view_of(), mut at) catch { b => fail wrap_json_bad(b) }
 }
 
 @inline
@@ -283,26 +271,35 @@ fn UnkTracker.finish(u: UnkTracker, src: [u8], obj_start: u64, limits: Limits) f
     }
 }
 
-// Fast single-pass count of direct `{...}` elements in a JSON array when remaining input >= 16 KiB.
-// Eliminates repeated Vec doubling reallocs (especially critical for 2,840-byte Material structs).
+@inline
+fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+// Fast single-pass count of comma-separated `{...}` elements in a well-framed JSON array
+// when remaining input >= 16 KiB. Rejects malformed token runs (missing commas, unexpected
+// tokens, unclosed EOF) by returning 0, and caps by `arr_bytes / min_bytes_per_obj` so a
+// tiny crafted array of empty `{}` cannot amplify preallocation.
 // Pure capacity hint: strict RFC 8259 parsing and validation still run in the Pull pass.
-fn estimate_obj_array_cap(src: [u8], arr_start: u64, limits: Limits, max_cap: u64) -> u64 {
-    if src.len() < arr_start || src.len() - arr_start < 16384 {
+fn estimate_obj_array_cap(src: [u8], arr_start: u64, limits: Limits, max_cap: u64, min_bytes_per_obj: u64) -> u64 {
+    if src.len() < arr_start || src.len() - arr_start < 16384 || min_bytes_per_obj == 0 {
         return 0
     }
     let pos = arr_start
-    while pos < src.len() && (src[pos] == ' ' || src[pos] == '\n' || src[pos] == '\r' || src[pos] == '\t') {
+    while pos < src.len() && is_json_ws(src[pos]) {
         pos += 1
     }
     if pos >= src.len() || src[pos] != '[' {
         return 0
     }
+    let open_pos = pos
     pos += 1
-    let cap = if limits.max_items < max_cap { limits.max_items } else { max_cap }
     let depth: u64 = 0
     let in_str = false
     let esc = false
     let objs: u64 = 0
+    // State when depth == 0: 0 = start (']' or '{'), 1 = after ',' (must be '{'), 2 = after '}' (',' or ']').
+    let state: u8 = 0u8
     while pos < src.len() {
         let b = src[pos]
         if in_str {
@@ -313,23 +310,50 @@ fn estimate_obj_array_cap(src: [u8], arr_start: u64, limits: Limits, max_cap: u6
             } else if b == '"' {
                 in_str = false
             }
+        } else if depth == 0 {
+            if is_json_ws(b) {
+                // ignore whitespace between array elements
+            } else if state == 0u8 {
+                if b == ']' {
+                    return 0
+                } else if b == '{' {
+                    depth = 1
+                } else {
+                    return 0
+                }
+            } else if state == 1u8 {
+                if b == '{' {
+                    depth = 1
+                } else {
+                    return 0
+                }
+            } else {
+                if b == ',' {
+                    state = 1u8
+                } else if b == ']' {
+                    let arr_bytes = pos - open_pos + 1
+                    let ratio_cap = arr_bytes / min_bytes_per_obj
+                    let cap = if limits.max_items < max_cap { limits.max_items } else { max_cap }
+                    if ratio_cap < cap { cap = ratio_cap }
+                    return if objs < cap { objs } else { cap }
+                } else {
+                    return 0
+                }
+            }
         } else if b == '"' {
             in_str = true
         } else if b == '{' {
-            if depth == 0 {
-                objs += 1
-                if objs >= cap { return cap }
-            }
             depth += 1
         } else if b == '}' {
-            if depth == 0 { return objs }
             depth -= 1
-        } else if b == ']' && depth == 0 {
-            return objs
+            if depth == 0 {
+                objs += 1
+                state = 2u8
+            }
         }
         pos += 1
     }
-    objs
+    0
 }
 
 fn pull_f64_into(mut p: std.json.Pull, mut dst: [f64], msg: str) fails { Error } {
