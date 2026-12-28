@@ -1,0 +1,16 @@
+namespace gltf_wasm_bench
+
+@export("wasm_parse_validate_glb")
+pub fn wasm_parse_validate_glb(glb: [u8]) -> u64 {
+    let doc_res = try {
+        let (doc, _bin) = gltf.parse_glb_document_view(glb, gltf.Limits.default())?
+        doc.nodes.len()
+            ^ (doc.meshes.len() << 12)
+            ^ (doc.accessors.len() << 24)
+            ^ (doc.materials.len() << 36)
+    }
+    match doc_res {
+        .Ok(d) => d,
+        .Err(_) => std.u64.MAX,
+    }
+}

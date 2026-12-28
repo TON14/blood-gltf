@@ -292,6 +292,71 @@ priv fn ensure_index_bv_for_type(
 // Decode every primitive declaring KHR_draco_mesh_compression via pure-Blood `blood-draco`.
 // Leaves non-Draco documents completely unchanged.
 pub fn decompress_draco_meshes(move doc: Document, move buffers: Vec<Vec<u8>>, limits: Limits) -> (Document, Vec<Vec<u8>>) fails { Error } {
+    let empty_bvs: Vec<u64> = []
+    let empty_meshes: Vec<Result<draco.Mesh, Error>> = []
+    decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes)?
+}
+
+// Parallel variant: decodes every unique Draco bufferView concurrently via `std.tasks.par_map_dynamic`
+// (`needs { std.tasks.Tasks }`, library remains `caps: []`), then materializes bufferViews and accessors
+// strictly in document order for bit-exact parity with `decompress_draco_meshes`.
+pub fn decompress_draco_meshes_par(move doc: Document, move buffers: Vec<Vec<u8>>, limits: Limits) -> (Document, Vec<Vec<u8>>) needs { std.tasks.Tasks } fails { Error } {
+    if buffers.len() != doc.buffers.len() {
+        fail Error.new(.LengthMismatch, "buffers length does not match doc.buffers length", buffers.len())
+    }
+    let cum_bytes: u64 = 0
+    for i in 0..buffers.len() {
+        cum_bytes = check_cum_buffer_bytes(cum_bytes, buffers[i].len(), limits, i)?
+    }
+    let unique_bvs: Vec<u64> = []
+    let n_bvs = doc.buffer_views.len()
+    for mi in 0..doc.meshes.len() {
+        let prims = doc.meshes[mi].primitives.view_of()
+        for pi in 0..prims.len() {
+            if prims[pi].draco is .Some(dr) {
+                if dr.buffer_view < n_bvs {
+                    let already = for k in 0..unique_bvs.len() {
+                        if unique_bvs[k] == dr.buffer_view { break true }
+                    } else { false }
+                    if !already {
+                        unique_bvs.push(dr.buffer_view)
+                    }
+                }
+            }
+        }
+    }
+    if unique_bvs.len() <= 1 {
+        let empty_bvs: Vec<u64> = []
+        let empty_meshes: Vec<Result<draco.Mesh, Error>> = []
+        return decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes)?
+    }
+    // Snapshot owned encoded slices for Shareable parallel workers (zero Mutex, zero shared mutable state).
+    let jobs: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(unique_bvs.len())
+    for i in 0..unique_bvs.len() {
+        let bv_idx = unique_bvs[i]
+        let enc = buffer_view_bytes_in(doc, buffers.view_of(), bv_idx)?.to_vec()
+        jobs.push((bv_idx, move enc))
+    }
+    let rem_bytes = limits.max_bin_bytes - cum_bytes
+    let dr_limits = make_draco_limits(limits, rem_bytes)
+    let results: Vec<Result<draco.Mesh, Error>> = std.tasks.par_map_dynamic(jobs.view_of(), 1) { job =>
+        let bv_idx = job.0
+        try {
+            draco.decode_mesh(job.1.view_of(), dr_limits) catch {
+                e => fail map_draco_error(e, bv_idx),
+            }
+        }
+    }
+    decompress_draco_meshes_inner(move doc, move buffers, limits, unique_bvs, move results)?
+}
+
+priv fn decompress_draco_meshes_inner(
+    move doc: Document,
+    move buffers: Vec<Vec<u8>>,
+    limits: Limits,
+    pre_bvs: Vec<u64>,
+    move pre_meshes: Vec<Result<draco.Mesh, Error>>,
+) -> (Document, Vec<Vec<u8>>) fails { Error } {
     if buffers.len() != doc.buffers.len() {
         fail Error.new(.LengthMismatch, "buffers length does not match doc.buffers length", buffers.len())
     }
@@ -414,6 +479,14 @@ pub fn decompress_draco_meshes(move doc: Document, move buffers: Vec<Vec<u8>>, l
     let new_buf_idx = buffers.len()
     let decoded_buf: Vec<u8> = []
     let cache: Vec<CachedDracoBv> = []
+    let pre_opt: Vec<Option<draco.Mesh>> = Vec.with_capacity<Option<draco.Mesh>>(pre_meshes.len())
+    let pre_err: Vec<Option<Error>> = Vec.with_capacity<Option<Error>>(pre_meshes.len())
+    for pm in move pre_meshes {
+        match move pm {
+            .Ok(m) => { pre_opt.push(.Some(move m)); pre_err.push(.None) },
+            .Err(e) => { pre_opt.push(.None); pre_err.push(.Some(e)) },
+        }
+    }
     let acc_owner_bv: Vec<Option<u64>> = Vec.filled<Option<u64>>(n_accs, .None)
     let acc_owner_role: Vec<u8> = Vec.filled<u8>(n_accs, 0u8)
     let acc_owner_uid: Vec<u32> = Vec.filled<u32>(n_accs, 0u32)
@@ -468,8 +541,23 @@ pub fn decompress_draco_meshes(move doc: Document, move buffers: Vec<Vec<u8>>, l
                     let encoded = buffer_view_bytes_in(doc, buffers.view_of(), src_bv_idx)?
                     let rem_bytes = limits.max_bin_bytes - cum_bytes
                     let dr_limits = make_draco_limits(limits, rem_bytes)
-                    let mesh = draco.decode_mesh(encoded, dr_limits) catch {
-                        e => fail map_draco_error(e, src_bv_idx),
+                    let pre_pos = for pk in 0..pre_bvs.len() {
+                        if pre_bvs[pk] == src_bv_idx { break pk }
+                    } else { pre_bvs.len() }
+                    let mesh: draco.Mesh = if pre_pos < pre_bvs.len() {
+                        if pre_err[pre_pos] is .Some(pe) {
+                            fail pe.clone()
+                        }
+                        match std.mem.take(mut pre_opt[pre_pos]) {
+                            .Some(m) => move m,
+                            .None => draco.decode_mesh(encoded, dr_limits) catch {
+                                e => fail map_draco_error(e, src_bv_idx),
+                            },
+                        }
+                    } else {
+                        draco.decode_mesh(encoded, dr_limits) catch {
+                            e => fail map_draco_error(e, src_bv_idx),
+                        }
                     }
                     if mesh.num_faces == 0 || mesh.num_points == 0 {
                         fail Error.new(.InvalidValue, "Draco decoded mesh must have non-zero faces and points", src_bv_idx)
@@ -787,4 +875,16 @@ pub fn resolve_all_buffers_and_draco(move doc: Document, glb_bin: [u8], limits: 
 pub fn resolve_all_buffers_and_draco_with(move doc: Document, glb_bin: [u8], limits: Limits) -> (Document, Vec<Vec<u8>>) needs { ResourceLoader } fails { Error } {
     let buffers = resolve_all_buffers_with(doc, glb_bin, limits)?
     decompress_draco_meshes(move doc, move buffers, limits)?
+}
+
+// Parallel Draco decompression variant of `resolve_all_buffers_and_draco`.
+pub fn resolve_all_buffers_and_draco_par(move doc: Document, glb_bin: [u8], limits: Limits) -> (Document, Vec<Vec<u8>>) needs { std.tasks.Tasks } fails { Error } {
+    let buffers = resolve_all_buffers(doc, glb_bin, limits)?
+    decompress_draco_meshes_par(move doc, move buffers, limits)?
+}
+
+// Parallel Draco decompression variant of `resolve_all_buffers_and_draco_with`.
+pub fn resolve_all_buffers_and_draco_with_par(move doc: Document, glb_bin: [u8], limits: Limits) -> (Document, Vec<Vec<u8>>) needs { ResourceLoader, std.tasks.Tasks } fails { Error } {
+    let buffers = resolve_all_buffers_with(doc, glb_bin, limits)?
+    decompress_draco_meshes_par(move doc, move buffers, limits)?
 }

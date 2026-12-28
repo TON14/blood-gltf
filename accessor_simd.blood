@@ -1,0 +1,141 @@
+// Kernel: fill_vec2_f32_tight, fill_vec3_f32_tight, fill_vec4_f32_tight, and mesh_bounds_vec3_f32_simd use std.simd.f32x4/f32x8 unrolled vector loads and min/max reductions without per-component enum dispatch or temporary Vec allocation.
+// Reference: accessor.blood#fill_vec3_f32
+// Test: gltf_tests.blood#SIMD accessor readers and zero-alloc mesh_bounds match scalar reference
+namespace gltf
+
+priv fn fill_vec2_f32_tight(buf: [u8], base: u64, count: u64, mut out: Vec<[f32; 2]>) {
+    let tmp: [f32; 8] = [0.0f32; 8]
+    let i: u64 = 0
+    while i + 4 <= count {
+        let v = std.simd.f32x8.load(buf, base + i * 8)
+        std.simd.f32x8.store_slice(v, mut tmp, 0)
+        out[i] = [tmp[0], tmp[1]]
+        out[i + 1] = [tmp[2], tmp[3]]
+        out[i + 2] = [tmp[4], tmp[5]]
+        out[i + 3] = [tmp[6], tmp[7]]
+        i += 4
+    }
+    while i < count {
+        let at = base + i * 8
+        out[i] = [read_f32_le(buf, at), read_f32_le(buf, at + 4)]
+        i += 1
+    }
+}
+
+priv fn fill_vec3_f32_tight(buf: [u8], base: u64, count: u64, mut out: Vec<[f32; 3]>) {
+    let tmp0: [f32; 4] = [0.0f32; 4]
+    let tmp1: [f32; 4] = [0.0f32; 4]
+    let tmp2: [f32; 4] = [0.0f32; 4]
+    let i: u64 = 0
+    while i + 4 <= count {
+        let off = base + i * 12
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off), mut tmp0, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off + 16), mut tmp1, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off + 32), mut tmp2, 0)
+        out[i] = [tmp0[0], tmp0[1], tmp0[2]]
+        out[i + 1] = [tmp0[3], tmp1[0], tmp1[1]]
+        out[i + 2] = [tmp1[2], tmp1[3], tmp2[0]]
+        out[i + 3] = [tmp2[1], tmp2[2], tmp2[3]]
+        i += 4
+    }
+    while i < count {
+        let at = base + i * 12
+        out[i] = [read_f32_le(buf, at), read_f32_le(buf, at + 4), read_f32_le(buf, at + 8)]
+        i += 1
+    }
+}
+
+priv fn fill_vec4_f32_tight(buf: [u8], base: u64, count: u64, mut out: Vec<[f32; 4]>) {
+    let tmp0: [f32; 4] = [0.0f32; 4]
+    let tmp1: [f32; 4] = [0.0f32; 4]
+    let i: u64 = 0
+    while i + 2 <= count {
+        let off = base + i * 16
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off), mut tmp0, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off + 16), mut tmp1, 0)
+        out[i] = tmp0
+        out[i + 1] = tmp1
+        i += 2
+    }
+    while i < count {
+        let at = base + i * 16
+        out[i] = [read_f32_le(buf, at), read_f32_le(buf, at + 4), read_f32_le(buf, at + 8), read_f32_le(buf, at + 12)]
+        i += 1
+    }
+}
+
+// Zero-alloc SIMD AABB reduction over tightly-packed FLOAT VEC3 POSITION bytes.
+// Checks finiteness via NaN/Inf bounds without allocating any temporary Vec<[f32; 3]>.
+priv fn mesh_bounds_vec3_f32_simd(buf: [u8], base: u64, count: u64, acc_idx: u64) -> Option<([f32; 3], [f32; 3])> fails { Error } {
+    if count == 0 {
+        return .None
+    }
+    let p0x = read_f32_le(buf, base)
+    let p0y = read_f32_le(buf, base + 4)
+    let p0z = read_f32_le(buf, base + 8)
+    if !is_finite_f64(p0x.to_f64()) || !is_finite_f64(p0y.to_f64()) || !is_finite_f64(p0z.to_f64()) {
+        fail Error.new(.InvalidValue, "non-finite POSITION coordinate in mesh_bounds", acc_idx)
+    }
+
+    let vx_lo = std.simd.f32x4.splat(p0x)
+    let vy_lo = std.simd.f32x4.splat(p0y)
+    let vz_lo = std.simd.f32x4.splat(p0z)
+    let vx_hi = vx_lo
+    let vy_hi = vy_lo
+    let vz_hi = vz_lo
+    let t0: [f32; 4] = [0.0f32; 4]
+    let t1: [f32; 4] = [0.0f32; 4]
+    let t2: [f32; 4] = [0.0f32; 4]
+
+    let i: u64 = 1
+    while i + 4 <= count {
+        let off = base + i * 12
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off), mut t0, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off + 16), mut t1, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(buf, off + 32), mut t2, 0)
+        let x = std.simd.f32x4.from_array([t0[0], t0[3], t1[2], t2[1]])
+        let y = std.simd.f32x4.from_array([t0[1], t1[0], t1[3], t2[2]])
+        let z = std.simd.f32x4.from_array([t0[2], t1[1], t2[0], t2[3]])
+        // IEEE-754: (x - x) is 0.0 for all finite values and NaN for NaN/±Inf;
+        // horizontal addition strictly propagates NaN (unlike minnum/maxnum), and NaN != 0.0 is true.
+        let cx = std.simd.f32x4.sub(x, x)
+        let cy = std.simd.f32x4.sub(y, y)
+        let cz = std.simd.f32x4.sub(z, z)
+        let sum_check = std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(cx, cy), cz))
+        if sum_check != 0.0f32 {
+            fail Error.new(.InvalidValue, "non-finite POSITION coordinate in mesh_bounds", acc_idx)
+        }
+        vx_lo = std.simd.f32x4.min(vx_lo, x)
+        vy_lo = std.simd.f32x4.min(vy_lo, y)
+        vz_lo = std.simd.f32x4.min(vz_lo, z)
+        vx_hi = std.simd.f32x4.max(vx_hi, x)
+        vy_hi = std.simd.f32x4.max(vy_hi, y)
+        vz_hi = std.simd.f32x4.max(vz_hi, z)
+        i += 4
+    }
+
+    let lo_x = std.simd.f32x4.reduce_min(vx_lo)
+    let lo_y = std.simd.f32x4.reduce_min(vy_lo)
+    let lo_z = std.simd.f32x4.reduce_min(vz_lo)
+    let hi_x = std.simd.f32x4.reduce_max(vx_hi)
+    let hi_y = std.simd.f32x4.reduce_max(vy_hi)
+    let hi_z = std.simd.f32x4.reduce_max(vz_hi)
+
+    while i < count {
+        let at = base + i * 12
+        let px = read_f32_le(buf, at)
+        let py = read_f32_le(buf, at + 4)
+        let pz = read_f32_le(buf, at + 8)
+        if !is_finite_f64(px.to_f64()) || !is_finite_f64(py.to_f64()) || !is_finite_f64(pz.to_f64()) {
+            fail Error.new(.InvalidValue, "non-finite POSITION coordinate in mesh_bounds", acc_idx)
+        }
+        if px < lo_x { lo_x = px }
+        if py < lo_y { lo_y = py }
+        if pz < lo_z { lo_z = pz }
+        if px > hi_x { hi_x = px }
+        if py > hi_y { hi_y = py }
+        if pz > hi_z { hi_z = pz }
+        i += 1
+    }
+    .Some(([lo_x, lo_y, lo_z], [hi_x, hi_y, hi_z]))
+}

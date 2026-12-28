@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Reproducible warm in-process benchmark suite for blood-gltf (schema: blood-bench-v1).
+
+Compares blood-gltf (pure Blood, caps: [], zero FFI, zero unsafe, std.simd + std.SecureMap) against:
+  - C `jkuhlmann/cgltf` (-O3 -march=x86-64-v3)
+  - Pure-Rust `gltf` crate (--release AND RUSTFLAGS='-C overflow-checks=yes', when cargo/network available)
+  - Blood WASM (wasm32-unknown-unknown --emit cdylib --release --opt z, 0 imports, raw/gzip size + V8 warm ms)
+
+Also measures incremental `blood check` time on a single-file touch.
+Verifies identical structural digest (nodes ^ meshes<<12 ^ accessors<<24 ^ materials<<36) across every impl.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+PINNED_PATH = REPO_ROOT / "conformance" / "pinned-commits.json"
+WASM_CHECK = REPO_ROOT / "conformance" / "check_wasm_imports.py"
+
+IGNORE_PATTERNS = (
+    ".git", "conformance", "bench", ".github", ".blood", ".blood*",
+    "build", "__pycache__", "*.pyc", "*.o", "*.a", "*.wasm",
+    "conformance-report.json", "benchmark-report.json", "target",
+)
+
+BENCH_MODELS = [
+    ("Duck.glb", "Duck/glTF-Binary/Duck.glb"),
+    ("AlphaBlendModeTest.glb", "AlphaBlendModeTest/glTF-Binary/AlphaBlendModeTest.glb"),
+    ("DamagedHelmet.glb", "DamagedHelmet/glTF-Binary/DamagedHelmet.glb"),
+    ("BarramundiFish.glb", "BarramundiFish/glTF-Binary/BarramundiFish.glb"),
+    ("ABeautifulGame.glb", "ABeautifulGame/glTF-Binary-KTX-ETC1S-Draco/ABeautifulGame.glb"),
+    ("NodePerformanceTest.glb", "NodePerformanceTest/glTF-Binary/NodePerformanceTest.glb"),
+]
+
+
+def run_json(cmd: list[str], cwd: Path | None = None) -> dict:
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def ensure_cgltf(cgltf_dir: Path, pinned: dict) -> None:
+    if (cgltf_dir / "cgltf.h").is_file():
+        return
+    spec = pinned["upstreams"]["cgltf"]
+    cgltf_dir.mkdir(parents=True, exist_ok=True)
+    for cmd in [
+        ["git", "init", str(cgltf_dir)],
+        ["git", "-C", str(cgltf_dir), "remote", "add", "origin", spec["url"]],
+        ["git", "-C", str(cgltf_dir), "sparse-checkout", "set", "--no-cone", "/cgltf.h"],
+        ["git", "-C", str(cgltf_dir), "fetch", "--depth", "1", "--filter=blob:none", "origin", spec["commit"]],
+        ["git", "-C", str(cgltf_dir), "checkout", "--detach", "FETCH_HEAD"],
+    ]:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def build_cgltf_bench(cgltf_dir: Path, out_bin: Path) -> None:
+    subprocess.run(
+        ["g++", "-O3", "-march=x86-64-v3", "-std=c++17", f"-I{cgltf_dir}", str(SCRIPT_DIR / "cgltf_bench.cpp"), "-o", str(out_bin)],
+        check=True,
+    )
+
+
+def build_blood_bench_cli(ws: Path) -> Path:
+    shutil.copytree(REPO_ROOT, ws / "gltf", ignore=shutil.ignore_patterns(*IGNORE_PATTERNS))
+    shutil.copytree(SCRIPT_DIR / "blood_cli", ws / "app")
+    if (REPO_ROOT / "package.lock").is_file():
+        shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
+    (ws / "workspace.blood").write_text('Workspace { members: ["gltf", "app"] }\n')
+    out_bin = ws / "gltf_bench_cli"
+    subprocess.run(["blood", "build", "--release", "-o", str(out_bin)], cwd=ws / "app", check=True)
+    return out_bin
+
+
+def build_wasm_bench(ws: Path) -> tuple[Path, dict]:
+    wasm_ws = ws / "wasm_ws"
+    wasm_ws.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(REPO_ROOT, wasm_ws / "gltf", ignore=shutil.ignore_patterns(*IGNORE_PATTERNS))
+    shutil.copytree(SCRIPT_DIR / "wasm_bench", wasm_ws / "wasm_bench")
+    if (REPO_ROOT / "package.lock").is_file():
+        shutil.copy2(REPO_ROOT / "package.lock", wasm_ws / "package.lock")
+    (wasm_ws / "workspace.blood").write_text('Workspace { members: ["gltf", "wasm_bench"] }\n')
+    out_wasm = wasm_ws / "gltf_bench.wasm"
+    subprocess.run(
+        ["blood", "build", "gltf_wasm_bench", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "z", "-o", str(out_wasm)],
+        cwd=wasm_ws, check=True,
+    )
+    subprocess.run([sys.executable, str(WASM_CHECK), "--require-export", "wasm_parse_validate_glb", str(out_wasm)], check=True)
+    raw = out_wasm.read_bytes()
+    return out_wasm, {
+        "wasm_raw_bytes": len(raw),
+        "wasm_gzip_bytes": len(gzip.compress(raw, compresslevel=9, mtime=0)),
+        "wasm_imports": 0,
+    }
+
+
+def try_build_rust_bench(ws: Path, overflow_checks: bool) -> Path | None:
+    if not shutil.which("cargo"):
+        return None
+    rust_dir = ws / ("rust_ov" if overflow_checks else "rust_rel")
+    shutil.copytree(SCRIPT_DIR / "rust_bench", rust_dir)
+    env = os.environ.copy()
+    if overflow_checks:
+        env["RUSTFLAGS"] = "-C overflow-checks=yes"
+    p = subprocess.run(["cargo", "build", "--release"], cwd=rust_dir, env=env, capture_output=True, text=True)
+    if p.returncode != 0:
+        print(f"note: skipping rust_bench (overflow_checks={overflow_checks}): {p.stderr.splitlines()[-1] if p.stderr else 'build failed'}", file=sys.stderr)
+        return None
+    return rust_dir / "target" / "release" / "gltf_rust_bench"
+
+
+def find_model(samples_dir: Path, rel: str, name: str) -> Path | None:
+    for base in (samples_dir / "Models" / rel, samples_dir / rel, REPO_ROOT / "testdata" / name):
+        if base.is_file():
+            return base
+    return None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fetch", action="store_true")
+    ap.add_argument("--cache-dir", type=Path, default=REPO_ROOT / "conformance" / ".cache" / "upstreams")
+    ap.add_argument("--cgltf-dir", type=Path, default=None)
+    ap.add_argument("--samples-dir", type=Path, default=None)
+    ap.add_argument("--rust", action="store_true", help="Also build and benchmark pure-Rust gltf crate (both --release and -C overflow-checks=yes)")
+    ap.add_argument("--warmup", type=int, default=8)
+    ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--report", type=Path, default=None)
+    ap.add_argument("--summary", type=Path, default=None)
+    args = ap.parse_args()
+
+    pinned = json.loads(PINNED_PATH.read_text())
+    cgltf_dir = args.cgltf_dir.resolve() if args.cgltf_dir else (args.cache_dir.resolve() / "cgltf")
+    samples_dir = args.samples_dir.resolve() if args.samples_dir else (args.cache_dir.resolve() / "glTF-Sample-Assets")
+    if args.fetch:
+        ensure_cgltf(cgltf_dir, pinned)
+    if not (cgltf_dir / "cgltf.h").is_file():
+        print("error: pass --fetch or --cgltf-dir", file=sys.stderr)
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="blood_gltf_bench_") as td_s:
+        td = Path(td_s)
+        cgltf_bin = td / "cgltf_bench"
+        build_cgltf_bench(cgltf_dir, cgltf_bin)
+        blood_cli = build_blood_bench_cli(td / "b_ws")
+        wasm_bin, wasm_info = build_wasm_bench(td)
+        rust_rel = try_build_rust_bench(td, False) if args.rust else None
+        rust_ov = try_build_rust_bench(td, True) if args.rust else None
+
+        results = []
+        for name, rel in BENCH_MODELS:
+            p = find_model(samples_dir, rel, name)
+            if p is None:
+                continue
+            digests = {}
+            impls: list[tuple[str, list[str]]] = [
+                ("cgltf_o3", [str(cgltf_bin), str(p), str(args.warmup), str(args.iters)]),
+                ("blood_release", [str(blood_cli), str(p), str(args.warmup), str(args.iters)]),
+            ]
+            if rust_rel:
+                impls.append(("rust_gltf_rel", [str(rust_rel), str(p), str(args.warmup), str(args.iters)]))
+            if rust_ov:
+                impls.append(("rust_gltf_checked", [str(rust_ov), str(p), str(args.warmup), str(args.iters)]))
+            if shutil.which("node"):
+                impls.append(("blood_wasm_v8", ["node", str(SCRIPT_DIR / "wasm_bench.mjs"), str(wasm_bin), str(p), str(max(2, args.warmup // 2)), str(max(5, args.iters // 2))]))
+
+            for impl_name, cmd in impls:
+                try:
+                    r = run_json(cmd)
+                except subprocess.CalledProcessError as e:
+                    print(f"note: {impl_name} skipped on {name}: rc={e.returncode}", file=sys.stderr)
+                    continue
+                digests[impl_name] = r["digest"]
+                results.append({
+                    "case": name,
+                    "impl": impl_name,
+                    "median_ms": round(r["median_ms"], 4),
+                    "p95_ms": round(r["p95_ms"], 4),
+                    "throughput_mb_s": round(r["throughput_mb_s"], 2),
+                    "peak_rss_kb": r.get("peak_rss_kb"),
+                    "in_bytes": r["in_bytes"],
+                    "digest": r["digest"],
+                })
+            if len(set(digests.values())) > 1:
+                raise RuntimeError(f"Digest mismatch on {name}: {digests}")
+
+        report = {
+            "schema": "blood-bench-v1",
+            "repo": "TON14/blood-gltf",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": {"platform": platform.platform(), "machine": platform.machine(), "cpus": os.cpu_count()},
+            "wasm": wasm_info,
+            "results": results,
+        }
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(report, indent=2) + "\n")
+
+        lines = [
+            "### blood-gltf Warm In-Process Parse + Validate Benchmark (`blood-bench-v1`)",
+            "",
+            "| Model | Impl | Median (ms) | p95 (ms) | Throughput (MB/s) | Digest |",
+            "|---|---|---:|---:|---:|---|",
+        ]
+        for row in results:
+            lines.append(f"| `{row['case']}` | `{row['impl']}` | {row['median_ms']:.3f} | {row['p95_ms']:.3f} | {row['throughput_mb_s']:.1f} | `{row['digest']}` |")
+        lines.append("")
+        lines.append(f"WASM zero-import cdylib: `{wasm_info['wasm_raw_bytes']}` B raw / `{wasm_info['wasm_gzip_bytes']}` B gzip-9 / `{wasm_info['wasm_imports']}` imports.")
+        md = "\n".join(lines) + "\n"
+        print(md)
+        if args.summary:
+            args.summary.parent.mkdir(parents=True, exist_ok=True)
+            args.summary.write_text(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

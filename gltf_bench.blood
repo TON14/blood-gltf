@@ -1,0 +1,137 @@
+namespace gltf
+
+// Standalone warm in-process benchmarks for `blood bench` (zero filesystem deps).
+// Run with: `blood bench --samples 12`
+
+priv fn bench_build_glb(vert_count: u64, node_count: u64) -> Vec<u8> {
+    let pos_bytes = vert_count * 12
+    let nrm_bytes = vert_count * 12
+    let uv_bytes = vert_count * 8
+    let idx_count = (vert_count / 3) * 3
+    let idx_bytes = idx_count * 4
+    let bin_len = pos_bytes + nrm_bytes + uv_bytes + idx_bytes
+
+    let w = std.bytes.Writer.with_capacity(bin_len)
+    let lo_x: f32 = 0.0
+    let hi_x: f32 = 0.0
+    for i in 0..vert_count {
+        let fi = i.to_f32()
+        let x = (i % 64).to_f32() * 0.1
+        let y = ((i / 64) % 64).to_f32() * 0.1
+        let z = (i / 4096).to_f32() * 0.1 + fi * 0.0001
+        if i == 0 || x < lo_x { lo_x = x }
+        if i == 0 || x > hi_x { hi_x = x }
+        w.push_u32_le(std.f32.to_bits(x))
+        w.push_u32_le(std.f32.to_bits(y))
+        w.push_u32_le(std.f32.to_bits(z))
+    }
+    for _i in 0..vert_count {
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+        w.push_u32_le(std.f32.to_bits(1.0f32))
+        w.push_u32_le(std.f32.to_bits(0.0f32))
+    }
+    for i in 0..vert_count {
+        let u = (i % 32).to_f32() / 32.0
+        let v = ((i / 32) % 32).to_f32() / 32.0
+        w.push_u32_le(std.f32.to_bits(u))
+        w.push_u32_le(std.f32.to_bits(v))
+    }
+    for i in 0..idx_count {
+        w.push_u32_le(i.to_u32())
+    }
+    let bin = w.into_vec()
+
+    let j = std.bytes.Bytes.new()
+    j.push_str("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[")
+    for ni in 0..node_count {
+        if ni > 0 { j.push_str(",") }
+        if ni + 1 < node_count {
+            let child = ni + 1
+            j.push_str("{\"mesh\":0,\"translation\":[0.1,0.2,0.3],\"rotation\":[0,0,0,1],\"scale\":[1,1,1],\"children\":[${child}]}")
+        } else {
+            j.push_str("{\"mesh\":0,\"translation\":[0.1,0.2,0.3],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}")
+        }
+    }
+    j.push_str("],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"name\":\"mat0\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.4,0.2,1.0],\"metallicFactor\":0.5,\"roughnessFactor\":0.4}}],\"accessors\":[")
+    j.push_str("{\"bufferView\":0,\"componentType\":5126,\"count\":${vert_count},\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[6.3,6.3,10.0]},")
+    j.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":${vert_count},\"type\":\"VEC3\"},")
+    j.push_str("{\"bufferView\":2,\"componentType\":5126,\"count\":${vert_count},\"type\":\"VEC2\"},")
+    j.push_str("{\"bufferView\":3,\"componentType\":5125,\"count\":${idx_count},\"type\":\"SCALAR\"}],\"bufferViews\":[")
+    j.push_str("{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${pos_bytes},\"target\":34962},")
+    j.push_str("{\"buffer\":0,\"byteOffset\":${pos_bytes},\"byteLength\":${nrm_bytes},\"target\":34962},")
+    let uv_off = pos_bytes + nrm_bytes
+    j.push_str("{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_bytes},\"target\":34962},")
+    let idx_off = uv_off + uv_bytes
+    j.push_str("{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_bytes},\"target\":34963}],\"buffers\":[{\"byteLength\":${bin_len}}]}")
+    let json_bytes = j.into_vec()
+    encode_glb(json_bytes.view_of(), bin.view_of(), Limits.default()) catch { Error { .. } => [] }
+}
+
+pub fn bench_parse_validate_glb_30k(mut b: std.perf.Bencher) -> u64 {
+    let glb = bench_build_glb(30000, 64)
+    let limits = Limits.default()
+    b.set_bytes_per_iter(glb.len())
+    let chk = 0u64
+    while b.step() {
+        let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+        chk = doc.nodes.len() ^ (doc.accessors.len() << 8) ^ (bin.len() << 16)
+    }
+    chk.black_box()
+}
+
+pub fn bench_accessor_vec3_30k(mut b: std.perf.Bencher) -> u64 {
+    let glb = bench_build_glb(30000, 4)
+    let limits = Limits.default()
+    let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+    let bufs = resolve_all_buffers(doc, bin.view_of(), limits) catch { Error { .. } => return 0 }
+    b.set_bytes_per_iter(30000 * 12)
+    let chk = 0u64
+    while b.step() {
+        let pts = accessor_vec3_in(doc, bufs.view_of(), 0, limits) catch { Error { .. } => return 0 }
+        chk = pts.len() ^ std.f32.to_bits(pts[pts.len() - 1][2]).to_u64()
+    }
+    chk.black_box()
+}
+
+pub fn bench_mesh_bounds_30k(mut b: std.perf.Bencher) -> u64 {
+    let glb = bench_build_glb(30000, 4)
+    let limits = Limits.default()
+    let (doc, bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+    let bufs = resolve_all_buffers(doc, bin.view_of(), limits) catch { Error { .. } => return 0 }
+    b.set_bytes_per_iter(30000 * 12)
+    let chk = 0u64
+    while b.step() {
+        let res = mesh_bounds(doc, bufs.view_of(), 0, limits) catch { Error { .. } => return 0 }
+        if res is .Some((lo, hi)) {
+            chk = std.f32.to_bits(lo[0]).to_u64() ^ (std.f32.to_bits(hi[2]).to_u64() << 16)
+        }
+    }
+    chk.black_box()
+}
+
+pub fn bench_world_matrices_256(mut b: std.perf.Bencher) -> u64 {
+    let glb = bench_build_glb(300, 256)
+    let limits = Limits.default()
+    let (doc, _bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+    b.set_bytes_per_iter(256 * 128)
+    let chk = 0u64
+    while b.step() {
+        let ws = world_matrices(doc) catch { Error { .. } => return 0 }
+        chk = ws.len() ^ std.f64.to_bits(ws[ws.len() - 1][12])
+    }
+    chk.black_box()
+}
+
+pub fn bench_encode_document_64(mut b: std.perf.Bencher) -> u64 {
+    let glb = bench_build_glb(300, 64)
+    let limits = Limits.default()
+    let (doc, _bin) = parse_glb_document(glb.view_of(), limits) catch { Error { .. } => return 0 }
+    let encoded0 = encode_document(doc) catch { Error { .. } => return 0 }
+    b.set_bytes_per_iter(encoded0.len())
+    let chk = 0u64
+    while b.step() {
+        let out = encode_document(doc) catch { Error { .. } => return 0 }
+        chk = out.len() ^ out[out.len() - 1].to_u64()
+    }
+    chk.black_box()
+}

@@ -9,3 +9,12 @@ pub fn parse_glb_document(bytes: [u8], limits: Limits) -> (Document, Vec<u8>) fa
     let doc = from_glb(glb, limits)?
     (doc, move glb.bin)
 }
+
+// Zero-copy variant: validates GLB framing and returns `(doc, bin_view)` borrowing directly
+// from `bytes` without copying the binary chunk (no lifetime annotations required).
+pub fn parse_glb_document_view(bytes: [u8], limits: Limits) -> (Document, [u8]) fails { Error } {
+    let (json_view, bin_view) = parse_glb_view(bytes, limits)?
+    let doc = parse_raw(json_view, limits)?
+    validate_with_limits(doc, .Some(bin_view.len()), limits)?
+    (doc, bin_view)
+}

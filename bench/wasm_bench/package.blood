@@ -1,0 +1,9 @@
+Package {
+    name: "gltf_wasm_bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "gltf" }
+    ]
+    caps: []
+    ffi: Ffi { symbols: ["wasm_parse_validate_glb"] }
+}

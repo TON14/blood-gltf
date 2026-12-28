@@ -12,15 +12,24 @@ pub fn mat4_identity() -> [f64; 16] {
 }
 
 pub fn mat4_mul(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let c0 = std.simd.f64x4.load_slice(a, 0)
+    let c1 = std.simd.f64x4.load_slice(a, 4)
+    let c2 = std.simd.f64x4.load_slice(a, 8)
+    let c3 = std.simd.f64x4.load_slice(a, 12)
     let out: [f64; 16] = [0.0; 16]
     for col in 0..4u64 {
-        for row in 0..4u64 {
-            let sum: f64 = 0.0
-            for k in 0..4u64 {
-                sum += a[k * 4 + row] * b[col * 4 + k]
-            }
-            out[col * 4 + row] = sum
-        }
+        let bo = col * 4
+        let r = std.simd.f64x4.add(
+            std.simd.f64x4.add(
+                std.simd.f64x4.mul(c0, std.simd.f64x4.splat(b[bo])),
+                std.simd.f64x4.mul(c1, std.simd.f64x4.splat(b[bo + 1])),
+            ),
+            std.simd.f64x4.add(
+                std.simd.f64x4.mul(c2, std.simd.f64x4.splat(b[bo + 2])),
+                std.simd.f64x4.mul(c3, std.simd.f64x4.splat(b[bo + 3])),
+            ),
+        )
+        std.simd.f64x4.store_slice(r, mut out, bo)
     }
     out
 }
@@ -125,23 +134,54 @@ pub fn mesh_bounds(doc: Document, buffers: [Vec<u8>], mesh_index: u64, limits: L
     let hi: [f32; 3] = [0.0, 0.0, 0.0]
     for j in 0..prims.len() {
         if primitive_attribute(prims[j], "POSITION") is .Some(pos_acc) {
-            let pts = accessor_vec3_in(doc, buffers, pos_acc, limits)?
-            for k in 0..pts.len() {
-                let p = pts[k]
-                if !is_finite_f64(p[0].to_f64()) || !is_finite_f64(p[1].to_f64()) || !is_finite_f64(p[2].to_f64()) {
-                    fail Error.new(.InvalidValue, "non-finite POSITION coordinate in mesh_bounds", pos_acc)
+            let bounds_opt: Option<([f32; 3], [f32; 3])> = if pos_acc < doc.accessors.len()
+                && doc.accessors[pos_acc].accessor_type == .Vec3
+                && doc.accessors[pos_acc].component_type == .Float
+                && doc.accessors[pos_acc].sparse is .None
+                && doc.accessors[pos_acc].buffer_view is .Some(bv_idx)
+                && bv_idx < doc.buffer_views.len()
+                && (doc.buffer_views[bv_idx].byte_stride ?? 12) == 12
+            {
+                let (count, elem_size, _, _, _) = check_float_meta(doc, pos_acc, .Vec3, limits)?
+                let (bi, base) = checked_view_span_in_ex(doc, buffers, bv_idx, doc.accessors[pos_acc].byte_offset, count, elem_size, elem_size, 12, pos_acc)?
+                mesh_bounds_vec3_f32_simd(buffers[bi].view_of(), base, count, pos_acc)?
+            } else {
+                let pts = accessor_vec3_in(doc, buffers, pos_acc, limits)?
+                let p_has = false
+                let p_lo: [f32; 3] = [0.0, 0.0, 0.0]
+                let p_hi: [f32; 3] = [0.0, 0.0, 0.0]
+                for k in 0..pts.len() {
+                    let p = pts[k]
+                    if !is_finite_f64(p[0].to_f64()) || !is_finite_f64(p[1].to_f64()) || !is_finite_f64(p[2].to_f64()) {
+                        fail Error.new(.InvalidValue, "non-finite POSITION coordinate in mesh_bounds", pos_acc)
+                    }
+                    if !p_has {
+                        p_lo = p
+                        p_hi = p
+                        p_has = true
+                    } else {
+                        if p[0] < p_lo[0] { p_lo[0] = p[0] }
+                        if p[1] < p_lo[1] { p_lo[1] = p[1] }
+                        if p[2] < p_lo[2] { p_lo[2] = p[2] }
+                        if p[0] > p_hi[0] { p_hi[0] = p[0] }
+                        if p[1] > p_hi[1] { p_hi[1] = p[1] }
+                        if p[2] > p_hi[2] { p_hi[2] = p[2] }
+                    }
                 }
+                if p_has { .Some((p_lo, p_hi)) } else { .None }
+            }
+            if bounds_opt is .Some((plo, phi)) {
                 if !has_any {
-                    lo = p
-                    hi = p
+                    lo = plo
+                    hi = phi
                     has_any = true
                 } else {
-                    if p[0] < lo[0] { lo[0] = p[0] }
-                    if p[1] < lo[1] { lo[1] = p[1] }
-                    if p[2] < lo[2] { lo[2] = p[2] }
-                    if p[0] > hi[0] { hi[0] = p[0] }
-                    if p[1] > hi[1] { hi[1] = p[1] }
-                    if p[2] > hi[2] { hi[2] = p[2] }
+                    if plo[0] < lo[0] { lo[0] = plo[0] }
+                    if plo[1] < lo[1] { lo[1] = plo[1] }
+                    if plo[2] < lo[2] { lo[2] = plo[2] }
+                    if phi[0] > hi[0] { hi[0] = phi[0] }
+                    if phi[1] > hi[1] { hi[1] = phi[1] }
+                    if phi[2] > hi[2] { hi[2] = phi[2] }
                 }
             }
         }

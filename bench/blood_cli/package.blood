@@ -1,0 +1,7 @@
+Package {
+    name: "gltf_bench_cli"
+    entry: "gltf_bench_cli.main"
+    deps: [
+        Dep { name: "gltf" }
+    ]
+}

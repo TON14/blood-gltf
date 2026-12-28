@@ -3,39 +3,67 @@ namespace gltf
 // Shared low-level JSON cursor helpers, duplicate-key checking, raw extension/extras capture,
 // and public parse / from_glb / check_required_extensions entry points.
 
+@cold
 fn wrap_json_bad(b: std.json.Bad) -> Error {
     Error.new(.InvalidJson, b.format(), b.offset())
 }
 
+@cold
+fn err_invalid_value(msg: str, offset: u64) -> Error {
+    Error.new(.InvalidValue, msg.clone(), offset)
+}
+
+@inline
 fn require_object(c: std.json.Cursor, msg: str) fails { Error } {
     let kind = c.kind() catch { b => fail wrap_json_bad(b) }
     if kind != .Object {
-        fail Error.new(.InvalidValue, msg.clone(), c.offset())
+        fail err_invalid_value(msg, c.offset())
     }
 }
 
+@inline
 fn require_array(c: std.json.Cursor, msg: str) fails { Error } {
     let kind = c.kind() catch { b => fail wrap_json_bad(b) }
     if kind != .Array {
-        fail Error.new(.InvalidValue, msg.clone(), c.offset())
+        fail err_invalid_value(msg, c.offset())
     }
 }
 
+@inline
 fn check_limit(count: u64, limits: Limits, label: str, offset: u64) fails { Error } {
     if count >= limits.max_items {
         fail Error.new(.LimitExceeded, label.clone(), offset)
     }
 }
 
+@inline
 fn require_finite(v: f64, msg: str, offset: u64) fails { Error } {
     if !is_finite_f64(v) {
-        fail Error.new(.InvalidValue, msg.clone(), offset)
+        fail err_invalid_value(msg, offset)
     }
 }
 
+// Deterministic per-cursor SipHash-2-4 key (pure, caps: []): mixes document offset & magic constants
+// so untrusted JSON objects cannot trigger unseeded quadratic hash collisions.
+priv fn key_set_sip_key(offset: u64) -> std.crypto.SipKey {
+    let a = offset ^ 0x6a09e667f3bcc908u64
+    let b = (offset.wrapping_mul(0x9e3779b97f4a7c15u64)) ^ 0xbb67ae8584caa73bu64
+    let bytes: [u8; 16] = [
+        (a & 0xffu64).to_u8(), ((a >> 8) & 0xffu64).to_u8(), ((a >> 16) & 0xffu64).to_u8(), ((a >> 24) & 0xffu64).to_u8(),
+        ((a >> 32) & 0xffu64).to_u8(), ((a >> 40) & 0xffu64).to_u8(), ((a >> 48) & 0xffu64).to_u8(), ((a >> 56) & 0xffu64).to_u8(),
+        (b & 0xffu64).to_u8(), ((b >> 8) & 0xffu64).to_u8(), ((b >> 16) & 0xffu64).to_u8(), ((b >> 24) & 0xffu64).to_u8(),
+        ((b >> 32) & 0xffu64).to_u8(), ((b >> 40) & 0xffu64).to_u8(), ((b >> 48) & 0xffu64).to_u8(), ((b >> 56) & 0xffu64).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
 // Reject duplicate keys in a JSON object (RFC 8259 / glTF 2.0 validator rule).
+// Fast path: inline Vec scan for <= 8 keys (zero hash table overhead).
+// Large-object path: spills to pure SipHash-2-4 std.SecureMap to prevent HashDoS.
 fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
-    let seen: Set<str> = Set.new<str>()
+    let small: Vec<str> = []
+    let use_map = false
+    let seen: std.SecureMap<str, ()> = std.SecureMap.with_key(key_set_sip_key(c.offset()))
     let cur = c
     let count: u64 = 0
     loop {
@@ -43,8 +71,27 @@ fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
         let .Some(fld) = next else { break }
         check_limit(count, limits, "object has too many keys", fld.value.offset())?
         let k = fld.key_str() catch { b => fail wrap_json_bad(b) }
-        if !seen.insert(move k) {
-            fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+        if !use_map {
+            for si in 0..small.len() {
+                if small[si] == k {
+                    fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+                }
+            }
+            if small.len() < 8 {
+                small.push(move k)
+            } else {
+                for sk in move small {
+                    seen.insert(move sk, ())
+                }
+                small = []
+                seen.insert(move k, ())
+                use_map = true
+            }
+        } else {
+            if seen.contains_str(k) {
+                fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+            }
+            seen.insert(move k, ())
         }
         count += 1
     }
@@ -56,7 +103,9 @@ fn check_unique_keys_deep(c: std.json.Cursor, limits: Limits, depth: u64) fails 
     }
     let kind = c.kind() catch { b => fail wrap_json_bad(b) }
     if kind == .Object {
-        let seen: Set<str> = Set.new<str>()
+        let small: Vec<str> = []
+        let use_map = false
+        let seen: std.SecureMap<str, ()> = std.SecureMap.with_key(key_set_sip_key(c.offset()))
         let cur = c
         let count: u64 = 0
         loop {
@@ -64,8 +113,27 @@ fn check_unique_keys_deep(c: std.json.Cursor, limits: Limits, depth: u64) fails 
             let .Some(fld) = next else { break }
             check_limit(count, limits, "object has too many keys", fld.value.offset())?
             let k = fld.key_str() catch { b => fail wrap_json_bad(b) }
-            if !seen.insert(move k) {
-                fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+            if !use_map {
+                for si in 0..small.len() {
+                    if small[si] == k {
+                        fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+                    }
+                }
+                if small.len() < 8 {
+                    small.push(move k)
+                } else {
+                    for sk in move small {
+                        seen.insert(move sk, ())
+                    }
+                    small = []
+                    seen.insert(move k, ())
+                    use_map = true
+                }
+            } else {
+                if seen.contains_str(k) {
+                    fail Error.new(.DuplicateKey, "duplicate key in JSON object", fld.value.offset())
+                }
+                seen.insert(move k, ())
             }
             check_unique_keys_deep(fld.value, limits, depth + 1)?
             count += 1
