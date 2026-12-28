@@ -30,12 +30,12 @@ const times = [];
 try {
   new Uint8Array(ex.memory.buffer, ptr, glb.length).set(glb);
   for (let i = 0; i < warmup; i++) {
-    digest = ex.wasm_parse_validate_glb(ptr, glb.length);
+    digest = BigInt.asUintN(64, ex.wasm_parse_validate_glb(ptr, glb.length));
     if (digest === 0xffffffffffffffffn) throw new Error("wasm parse failed");
   }
   for (let i = 0; i < iters; i++) {
     const t0 = performance.now();
-    digest = ex.wasm_parse_validate_glb(ptr, glb.length);
+    digest = BigInt.asUintN(64, ex.wasm_parse_validate_glb(ptr, glb.length));
     const t1 = performance.now();
     if (digest === 0xffffffffffffffffn) throw new Error("wasm parse failed");
     times.push(t1 - t0);

@@ -190,15 +190,6 @@ priv fn contains_u32(xs: [u32], val: u32) -> bool {
     false
 }
 
-priv fn find_cached_bv(cache: [CachedDracoBv], src_bv_idx: u64) -> Option<u64> {
-    for i in 0..cache.len() {
-        if cache[i].src_bv_idx == src_bv_idx {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 priv fn find_cached_attr(attrs: [CachedDracoAttr], unique_id: u32) -> Option<u64> {
     for i in 0..attrs.len() {
         if attrs[i].unique_id == unique_id {
@@ -294,15 +285,70 @@ priv fn ensure_index_bv_for_type(
 pub fn decompress_draco_meshes(move doc: Document, move buffers: Vec<Vec<u8>>, limits: Limits) -> (Document, Vec<Vec<u8>>) fails { Error } {
     let empty_bvs: Vec<u64> = []
     let empty_meshes: Vec<Result<draco.Mesh, Error>> = []
-    decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes)?
+    decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes, false)?
 }
 
-// Parallel variant: validates primitive metadata and deduplicates unique Draco bufferViews in O(1)
-// first, enforces a cumulative encoded snapshot budget (`<= limits.max_bin_bytes`) so overlapping
-// bufferViews cannot amplify memory Kx, caps each concurrent worker's `max_output_bytes` to
-// `rem_bytes / unique_bvs.len()` (falling back to sequential if a single mesh needs more headroom
-// or if `unique_bvs.len() <= 1`), decodes concurrently via `std.tasks.par_map_dynamic`
-// (`needs { std.tasks.Tasks }`, library remains `caps: []`), and materializes strictly in document order.
+priv fn prescan_validate_draco_prim(doc: Document, mi: u64, pi: u64, n_bvs: u64, n_accs: u64) fails { Error } {
+    let p = doc.meshes[mi].primitives[pi]
+    let .Some(dr) = p.draco else {
+        return
+    }
+    let src_bv_idx = dr.buffer_view
+    if src_bv_idx >= n_bvs {
+        fail Error.new(.OutOfBounds, "KHR_draco_mesh_compression bufferView out of bounds", src_bv_idx)
+    }
+    if p.mode != .Triangles {
+        fail Error.new(.InvalidValue, "KHR_draco_mesh_compression requires TRIANGLES primitive mode", src_bv_idx)
+    }
+    if p.attributes.len() == 0 {
+        fail Error.new(.InvalidValue, "Draco primitive.attributes must be non-empty", src_bv_idx)
+    }
+    if dr.attributes.len() == 0 {
+        fail Error.new(.InvalidValue, "KHR_draco_mesh_compression.attributes must be non-empty", src_bv_idx)
+    }
+    let .Some(ia) = p.indices else {
+        fail Error.new(.MissingField, "KHR_draco_mesh_compression primitive must specify indices", src_bv_idx)
+    }
+    if ia >= n_accs {
+        fail Error.new(.OutOfBounds, "Draco primitive.indices accessor out of bounds", ia)
+    }
+    for ai in 0..p.attributes.len() {
+        let pa = p.attributes[ai]
+        if pa.accessor >= n_accs {
+            fail Error.new(.OutOfBounds, "Draco primitive attribute accessor out of bounds", pa.accessor)
+        }
+        for prev in 0..ai {
+            if p.attributes[prev].semantic == pa.semantic {
+                fail Error.new(.DuplicateKey, "duplicate attribute semantic in primitive", src_bv_idx)
+            }
+        }
+    }
+    for di in 0..dr.attributes.len() {
+        let da = dr.attributes[di]
+        if da.accessor > std.u32.MAX.to_u64() {
+            fail Error.new(.InvalidValue, "Draco attribute unique_id exceeds u32", da.accessor)
+        }
+        for prev in 0..di {
+            if dr.attributes[prev].semantic == da.semantic {
+                fail Error.new(.DuplicateKey, "duplicate attribute semantic in KHR_draco_mesh_compression", src_bv_idx)
+            }
+            if dr.attributes[prev].accessor == da.accessor {
+                fail Error.new(.InvalidValue, "duplicate Draco attribute unique_id in KHR_draco_mesh_compression", src_bv_idx)
+            }
+        }
+        if find_attr_in_slice(p.attributes.view_of(), da.semantic) is .None {
+            fail Error.new(.InvalidValue, "Draco attribute semantic missing from primitive.attributes", src_bv_idx)
+        }
+    }
+}
+
+// Parallel variant: runs full document-order primitive metadata validation and deduplicates unique
+// Draco bufferViews in O(1) first, enforces a cumulative encoded snapshot budget
+// (`<= limits.max_bin_bytes`) so overlapping bufferViews cannot amplify memory Kx, caps each
+// concurrent worker's `max_output_bytes` to `rem_bytes / unique_bvs.len()` (falling back to
+// sequential decode with full `rem_bytes` for any mesh that hits `.LimitExceeded` under the split
+// budget or when `unique_bvs.len() <= 1`), decodes concurrently via `std.tasks.par_map_dynamic`
+// (`needs { std.tasks.Tasks }`, library remains `caps: []`), and materializes in document order.
 pub fn decompress_draco_meshes_par(move doc: Document, move buffers: Vec<Vec<u8>>, limits: Limits) -> (Document, Vec<Vec<u8>>) needs { std.tasks.Tasks } fails { Error } {
     if buffers.len() != doc.buffers.len() {
         fail Error.new(.LengthMismatch, "buffers length does not match doc.buffers length", buffers.len())
@@ -317,30 +363,11 @@ pub fn decompress_draco_meshes_par(move doc: Document, move buffers: Vec<Vec<u8>
     let unique_bvs: Vec<u64> = []
     let has_draco = false
     for mi in 0..doc.meshes.len() {
-        let prims = doc.meshes[mi].primitives.view_of()
-        for pi in 0..prims.len() {
-            let p = prims[pi]
-            if p.draco is .Some(dr) {
+        let prims_len = doc.meshes[mi].primitives.len()
+        for pi in 0..prims_len {
+            if doc.meshes[mi].primitives[pi].draco is .Some(dr) {
                 has_draco = true
-                // Validate primitive metadata strictly in document order before any eager decode.
-                if dr.buffer_view >= n_bvs {
-                    fail Error.new(.OutOfBounds, "KHR_draco_mesh_compression bufferView out of bounds", dr.buffer_view)
-                }
-                if p.mode != .Triangles {
-                    fail Error.new(.InvalidValue, "KHR_draco_mesh_compression requires TRIANGLES primitive mode", dr.buffer_view)
-                }
-                if p.attributes.len() == 0 {
-                    fail Error.new(.InvalidValue, "Draco primitive.attributes must be non-empty", dr.buffer_view)
-                }
-                if dr.attributes.len() == 0 {
-                    fail Error.new(.InvalidValue, "KHR_draco_mesh_compression.attributes must be non-empty", dr.buffer_view)
-                }
-                let .Some(ia) = p.indices else {
-                    fail Error.new(.MissingField, "KHR_draco_mesh_compression primitive must specify indices", dr.buffer_view)
-                }
-                if ia >= n_accs {
-                    fail Error.new(.OutOfBounds, "Draco primitive.indices accessor out of bounds", ia)
-                }
+                prescan_validate_draco_prim(doc, mi, pi, n_bvs, n_accs)?
                 if !bv_seen[dr.buffer_view] {
                     bv_seen[dr.buffer_view] = true
                     unique_bvs.push(dr.buffer_view)
@@ -351,12 +378,13 @@ pub fn decompress_draco_meshes_par(move doc: Document, move buffers: Vec<Vec<u8>
     if !has_draco || unique_bvs.len() <= 1 {
         let empty_bvs: Vec<u64> = []
         let empty_meshes: Vec<Result<draco.Mesh, Error>> = []
-        return decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes)?
+        return decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes, true)?
     }
     if doc.buffers.len() >= limits.max_items {
         fail Error.new(.LimitExceeded, "buffers count exceeds max_items while decoding Draco", doc.buffers.len())
     }
     // Enforce cumulative snapshot cap so overlapping bufferViews cannot amplify RAM Kx.
+    let rem_bytes = limits.max_bin_bytes - cum_bytes
     let snap_bytes: u64 = 0
     let jobs: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(unique_bvs.len())
     for i in 0..unique_bvs.len() {
@@ -371,12 +399,11 @@ pub fn decompress_draco_meshes_par(move doc: Document, move buffers: Vec<Vec<u8>
         snap_bytes = next_snap
         jobs.push((bv_idx, view.to_vec()))
     }
-    let rem_bytes = limits.max_bin_bytes - cum_bytes
     let per_worker_budget = rem_bytes / unique_bvs.len()
-    if per_worker_budget == 0 {
+    if per_worker_budget == 0 || snap_bytes > rem_bytes {
         let empty_bvs: Vec<u64> = []
         let empty_meshes: Vec<Result<draco.Mesh, Error>> = []
-        return decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes)?
+        return decompress_draco_meshes_inner(move doc, move buffers, limits, empty_bvs, move empty_meshes, true)?
     }
     let dr_limits = make_draco_limits(limits, per_worker_budget)
     let results: Vec<Result<draco.Mesh, Error>> = std.tasks.par_map_dynamic(jobs.view_of(), 1) { job =>
@@ -387,7 +414,7 @@ pub fn decompress_draco_meshes_par(move doc: Document, move buffers: Vec<Vec<u8>
             }
         }
     }
-    decompress_draco_meshes_inner(move doc, move buffers, limits, unique_bvs, move results)?
+    decompress_draco_meshes_inner(move doc, move buffers, limits, unique_bvs, move results, per_worker_budget < rem_bytes)?
 }
 
 priv fn decompress_draco_meshes_inner(
@@ -396,6 +423,7 @@ priv fn decompress_draco_meshes_inner(
     limits: Limits,
     pre_bvs: Vec<u64>,
     move pre_meshes: Vec<Result<draco.Mesh, Error>>,
+    retry_limit_exceeded: bool,
 ) -> (Document, Vec<Vec<u8>>) fails { Error } {
     if buffers.len() != doc.buffers.len() {
         fail Error.new(.LengthMismatch, "buffers length does not match doc.buffers length", buffers.len())
@@ -519,12 +547,20 @@ priv fn decompress_draco_meshes_inner(
     let new_buf_idx = buffers.len()
     let decoded_buf: Vec<u8> = []
     let cache: Vec<CachedDracoBv> = []
+    let bv_to_cache: Vec<Option<u64>> = Vec.filled<Option<u64>>(n_bvs, .None)
     let pre_opt: Vec<Option<draco.Mesh>> = Vec.with_capacity<Option<draco.Mesh>>(pre_meshes.len())
     let pre_err: Vec<Option<Error>> = Vec.with_capacity<Option<Error>>(pre_meshes.len())
     for pm in move pre_meshes {
         match move pm {
             .Ok(m) => { pre_opt.push(.Some(move m)); pre_err.push(.None) },
-            .Err(e) => { pre_opt.push(.None); pre_err.push(.Some(e)) },
+            .Err(e) => {
+                pre_opt.push(.None)
+                if retry_limit_exceeded && e.kind == .LimitExceeded {
+                    pre_err.push(.None)
+                } else {
+                    pre_err.push(.Some(e))
+                }
+            },
         }
     }
     let bv_to_pre: Vec<Option<u64>> = Vec.filled<Option<u64>>(n_bvs, .None)
@@ -581,8 +617,8 @@ priv fn decompress_draco_meshes_inner(
                 }
             }
 
-            // Decode each unique Draco bufferView strictly once.
-            let cidx: u64 = match find_cached_bv(cache.view_of(), src_bv_idx) {
+            // Decode each unique Draco bufferView strictly once (O(1) cache lookup).
+            let cidx: u64 = match bv_to_cache[src_bv_idx] {
                 .Some(existing) => existing,
                 .None => {
                     let encoded = buffer_view_bytes_in(doc, buffers.view_of(), src_bv_idx)?
@@ -714,6 +750,7 @@ priv fn decompress_draco_meshes_inner(
                         idx_bvs,
                         attrs: cached_attrs,
                     })
+                    bv_to_cache[src_bv_idx] = .Some(new_cidx)
                     new_cidx
                 },
             }

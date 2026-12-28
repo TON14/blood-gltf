@@ -541,6 +541,7 @@ test "coverage: parallel Draco decompression matches sequential across 2 unique 
     let (doc_w2, bufs_w) = provide { std.tasks.PoolTasks, ShowcaseMemLoader } {
         resolve_all_buffers_and_draco_with_par(move doc_w, bin_w.view_of(), limits)?
     }
+    assert doc_w2.buffers.len() == doc_s2.buffers.len()
     assert bufs_w.len() == bufs_s.len()
     for i in 0..bufs_s.len() {
         assert bufs_w[i].view_of() == bufs_s[i].view_of()
