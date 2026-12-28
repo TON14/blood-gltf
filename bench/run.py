@@ -49,7 +49,7 @@ def glb_json_chunk_bytes(path: Path) -> int | None:
     try:
         with path.open("rb") as f:
             hdr = f.read(20)
-        if len(hdr) < 20 or hdr[:4] != b"glTF":
+        if len(hdr) < 20 or hdr[:4] != b"glTF" or hdr[16:20] != b"JSON":
             return None
         import struct
         return int(struct.unpack_from("<I", hdr, 12)[0])
@@ -57,11 +57,30 @@ def glb_json_chunk_bytes(path: Path) -> int | None:
         return None
 
 
+_GNU_TIME_BIN: str | None = None
+_GNU_TIME_PROBED = False
+
+
+def gnu_time_bin() -> str | None:
+    global _GNU_TIME_BIN, _GNU_TIME_PROBED
+    if _GNU_TIME_PROBED:
+        return _GNU_TIME_BIN
+    _GNU_TIME_PROBED = True
+    if platform.system() != "Linux":
+        return None
+    cand = shutil.which("time")
+    if cand and Path(cand).name == "time":
+        probe = subprocess.run([cand, "-f", "%M", "true"], capture_output=True, text=True)
+        if probe.returncode == 0:
+            _GNU_TIME_BIN = cand
+    return _GNU_TIME_BIN
+
+
 def run_json(cmd: list[str], cwd: Path | None = None) -> dict:
-    # Prefer /usr/bin/time so every native target reports its true child peak RSS (KiB)
-    # rather than inheriting parent Python's fork() hiwater_rss (~19 MiB floor).
-    time_bin = shutil.which("time")
-    if time_bin and Path(time_bin).name == "time" and platform.system() == "Linux":
+    # Prefer GNU /usr/bin/time (probed for `-f %M` support) so every native target reports
+    # its true child peak RSS (KiB) rather than inheriting Python's fork() hiwater_rss.
+    time_bin = gnu_time_bin()
+    if time_bin:
         with tempfile.NamedTemporaryFile(prefix="blood_rss_", delete=False) as tf:
             rss_path = Path(tf.name)
         try:

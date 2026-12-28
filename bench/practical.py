@@ -109,6 +109,11 @@ pub fn bench_vec3_and_bounds(verts: u64, warmup: u64, iters: u64) -> (f64, f64, 
         ts_v.push(t2 - t1)
         ts_b.push(t3 - t2)
     }
+    for i in 0..verts {
+        if out_s[i] != out_v[i] {
+            fail Error.new(.InvalidValue, "SIMD vec3 output diverged from scalar", i)
+        }
+    }
     (median_ms(mut ts_s), median_ms(mut ts_v), median_ms(mut ts_b), chk)
 }
 
@@ -155,39 +160,62 @@ pub fn bench_roundtrip_glb(bytes: [u8], warmup: u64, iters: u64) -> (f64, u64) f
 
 pub fn bench_draco_seq_vs_par(bytes: [u8], is_glb: bool, iters: u64) -> (f64, f64, u64) needs { ResourceLoader, std.tasks.Tasks } fails { Error } {
     let limits = Limits.default()
+    // Warmup both sequential and parallel Draco decode paths before timing.
+    if is_glb {
+        let (ws, wbs) = parse_glb_document_view(bytes, limits)?
+        let _ = resolve_all_buffers_and_draco_with(move ws, wbs, limits)?
+        let (wp, wbp) = parse_glb_document_view(bytes, limits)?
+        let _ = resolve_all_buffers_and_draco_with_par(move wp, wbp, limits)?
+    } else {
+        let ws = parse(bytes, limits)?
+        let _ = resolve_all_buffers_and_draco_with(move ws, [], limits)?
+        let wp = parse(bytes, limits)?
+        let _ = resolve_all_buffers_and_draco_with_par(move wp, [], limits)?
+    }
     let ts_seq: Vec<u64> = Vec.with_capacity<u64>(iters)
     let ts_par: Vec<u64> = Vec.with_capacity<u64>(iters)
     let total_bytes: u64 = 0
     for _ in 0..iters {
-        let s_sum: u64 = 0
         let t0 = std.perf.now_ns()
-        if is_glb {
+        let bufs_s = if is_glb {
             let (doc_s, bin_s) = parse_glb_document_view(bytes, limits)?
-            let (_ds, bufs_s) = resolve_all_buffers_and_draco_with(move doc_s, bin_s, limits)?
-            for b in bufs_s { s_sum += b.len() }
+            let (_ds, b) = resolve_all_buffers_and_draco_with(move doc_s, bin_s, limits)?
+            b
         } else {
             let doc_s = parse(bytes, limits)?
-            let (_ds, bufs_s) = resolve_all_buffers_and_draco_with(move doc_s, [], limits)?
-            for b in bufs_s { s_sum += b.len() }
+            let (_ds, b) = resolve_all_buffers_and_draco_with(move doc_s, [], limits)?
+            b
         }
+        let s_sum: u64 = 0
+        for bi in 0..bufs_s.len() { s_sum += bufs_s[bi].len() }
         let _ = s_sum.black_box()
         let t1 = std.perf.now_ns()
         ts_seq.push(t1 - t0)
 
-        let p_sum: u64 = 0
         let t2 = std.perf.now_ns()
-        if is_glb {
+        let bufs_p = if is_glb {
             let (doc_p, bin_p) = parse_glb_document_view(bytes, limits)?
-            let (_dp, bufs_p) = resolve_all_buffers_and_draco_with_par(move doc_p, bin_p, limits)?
-            for b in bufs_p { p_sum += b.len() }
+            let (_dp, b) = resolve_all_buffers_and_draco_with_par(move doc_p, bin_p, limits)?
+            b
         } else {
             let doc_p = parse(bytes, limits)?
-            let (_dp, bufs_p) = resolve_all_buffers_and_draco_with_par(move doc_p, [], limits)?
-            for b in bufs_p { p_sum += b.len() }
+            let (_dp, b) = resolve_all_buffers_and_draco_with_par(move doc_p, [], limits)?
+            b
         }
+        let p_sum: u64 = 0
+        for bi in 0..bufs_p.len() { p_sum += bufs_p[bi].len() }
         let _ = p_sum.black_box()
         let t3 = std.perf.now_ns()
         ts_par.push(t3 - t2)
+
+        if s_sum != p_sum || bufs_s.len() != bufs_p.len() {
+            fail Error.new(.InvalidValue, "Draco parallel buffer count/size mismatch vs sequential", s_sum)
+        }
+        for bi in 0..bufs_s.len() {
+            if bufs_s[bi].view_of() != bufs_p[bi].view_of() {
+                fail Error.new(.InvalidValue, "Draco parallel decoded bytes differ from sequential", bi)
+            }
+        }
         total_bytes = s_sum
     }
     (median_ms(mut ts_seq), median_ms(mut ts_par), total_bytes)
@@ -250,7 +278,7 @@ def find_draco_models(samples_dir: Path) -> list[Path]:
         try:
             with p.open("rb") as f:
                 hdr = f.read(20)
-            if len(hdr) < 20 or hdr[:4] != b"glTF":
+            if len(hdr) < 20 or hdr[:4] != b"glTF" or hdr[16:20] != b"JSON":
                 continue
             import struct
             jlen = struct.unpack_from("<I", hdr, 12)[0]
