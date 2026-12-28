@@ -351,9 +351,13 @@ test "SecureMap large JSON object (> 8 keys) rejects duplicate keys at root and 
     }
     assert dup_rejected
 
-    // Root object > 8 keys (exercises check_unique_keys 8->9 spill boundary)
+    // Root object > 8 unknown keys (exercises UnkTracker 8->9 spill into check_unique_keys_at)
     let jr = std.bytes.Bytes.new()
-    jr.push_str("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[],\"nodes\":[],\"meshes\":[],\"buffers\":[],\"bufferViews\":[],\"accessors\":[],\"materials\":[],\"textures\":[],\"asset\":{\"version\":\"2.0\"}}")
+    jr.push_str("{\"asset\":{\"version\":\"2.0\"}")
+    for i in 0..10u64 {
+        jr.push_str(",\"u$i\":$i")
+    }
+    jr.push_str(",\"u3\":999}")
     let root_dup = try {
         let _ = parse(jr.view_of(), Limits.default())?
         false
@@ -361,6 +365,17 @@ test "SecureMap large JSON object (> 8 keys) rejects duplicate keys at root and 
         Error { kind, .. } => kind == .DuplicateKey,
     }
     assert root_dup
+
+    // Root known duplicate key (exercises u64 seen_bits bitmask on single-pass root Pull parser)
+    let jk = std.bytes.Bytes.new()
+    jk.push_str("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{}],\"asset\":{\"version\":\"2.0\"}}")
+    let known_dup = try {
+        let _ = parse(jk.view_of(), Limits.default())?
+        false
+    } catch {
+        Error { kind, .. } => kind == .DuplicateKey,
+    }
+    assert known_dup
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -380,12 +395,14 @@ priv struct DocModelState {
 }
 
 @derive(Copy)
-priv struct GlTfRoundTripModel {}
+priv struct GlTfRoundTripModel {
+    drop_unlit: bool
+}
 
-priv fn materialize_model_doc(s: DocModelState) -> Document {
+priv fn materialize_model_doc(s: DocModelState, drop_unlit: bool) -> Document {
     let exts: Vec<str> = []
     if !s.visible { exts.push("KHR_node_visibility") }
-    if s.unlit { exts.push("KHR_materials_unlit") }
+    if s.unlit && !drop_unlit { exts.push("KHR_materials_unlit") }
     if s.emissive { exts.push("KHR_materials_emissive_strength") }
     if s.variants > 0u8 { exts.push("KHR_materials_variants") }
 
@@ -413,7 +430,7 @@ priv fn materialize_model_doc(s: DocModelState) -> Document {
         alpha_cutoff: 0.5,
         double_sided: false,
         ext: MaterialExtensions {
-            unlit: s.unlit,
+            unlit: s.unlit && !drop_unlit,
             emissive_strength: if s.emissive { .Some(2.5) } else { .None },
             ior: .None,
             dispersion: .None,
@@ -491,7 +508,7 @@ impl verify.Model<DocModelState, DocAction> for GlTfRoundTripModel {
     }
     fn check(m: GlTfRoundTripModel, s: DocModelState, mut broken: Vec<verify.FailureId>) {
         let limits = Limits.default()
-        let doc = materialize_model_doc(s)
+        let doc = materialize_model_doc(s, m.drop_unlit)
         let enc1 = encode_document(doc) catch { Error { .. } => { broken.push(verify.FailureId.invariant("encode1", .Custom("encode_document failed"))); return } }
         let doc2 = parse(enc1.view_of(), limits) catch { Error { .. } => { broken.push(verify.FailureId.invariant("parse", .Custom("parse failed"))); return } }
         let enc2 = encode_document(doc2) catch { Error { .. } => { broken.push(verify.FailureId.invariant("encode2", .Custom("re-encode failed"))); return } }
@@ -507,8 +524,13 @@ impl verify.Model<DocModelState, DocAction> for GlTfRoundTripModel {
 }
 
 test "model check: Document mutation encode/parse/validate/encode idempotence across all states" {
-    let sp = verify.spec<GlTfRoundTripModel, DocModelState, DocAction>(GlTfRoundTripModel {})
+    let sp = verify.spec<GlTfRoundTripModel, DocModelState, DocAction>(GlTfRoundTripModel { drop_unlit: false })
     let _ = sp.explore(verify.ExploreOptions { name: "gltf_roundtrip", max_states: .Some(128), max_depth: .None, deadlock: false })
+
+    // Mutation non-vacuity: verify the model checker catches a mutant that drops KHR_materials_unlit.
+    let mut_sp = verify.spec<GlTfRoundTripModel, DocModelState, DocAction>(GlTfRoundTripModel { drop_unlit: true })
+    let mut_res = mut_sp.try_explore(verify.ExploreOptions { name: "gltf_roundtrip_mutant", max_states: .Some(128), max_depth: .None, deadlock: false })
+    verify.breaks("drop_unlit_extension", mut_res.verdict, verify.BreakOptions { op: .Some("idempotence"), kind: .None }).assert_caught()
 }
 
 test "coverage: parallel Draco decompression matches sequential across 2 unique bufferViews" {

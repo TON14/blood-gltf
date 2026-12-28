@@ -1,1097 +1,2531 @@
 namespace gltf
 
-// Section parsers for all 15 glTF 2.0 core sections plus ratified Khronos extensions.
-// Every object checks for duplicate JSON keys and preserves raw `extensions` & `extras` JSON.
+// Single-pass std.json.Pull section parsers for all 15 glTF 2.0 core sections
+// plus ratified Khronos extensions. Every object enforces duplicate-key detection
+// (u64 bitmask for known keys + UnkTracker for unknown keys) and preserves raw
+// `extensions` & `extras` JSON verbatim.
 
-fn parse_texture_transform(c: std.json.Cursor, limits: Limits) -> TextureTransform fails { Error } {
-    require_object(c, "KHR_texture_transform must be an object")?
-    check_unique_keys(c, limits)?
+fn pull_texture_transform(mut p: std.json.Pull, src: [u8], limits: Limits) -> TextureTransform fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
     let tt = TextureTransform.default()
-    let off_opt = c.opt_field("offset") catch { b => fail wrap_json_bad(b) }
-    if off_opt is .Some(oc) {
-        let ov = parse_f64_vec(oc, 2)?
-        if ov.len() != 2 { fail Error.new(.InvalidValue, "textureTransform.offset must have 2 elements", oc.offset()) }
-        tt.offset = [ov[0], ov[1]]
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "offset") {
+            mark_known_key(mut seen_bits, 0, off)?
+            tt.offset = pull_f64_2(mut p, "textureTransform.offset must have 2 elements")?
+        } else if key_is(k, "rotation") {
+            mark_known_key(mut seen_bits, 1, off)?
+            let rot = pull_f64(mut p)?
+            require_finite(rot, "textureTransform.rotation must be finite", off)?
+            tt.rotation = rot
+        } else if key_is(k, "scale") {
+            mark_known_key(mut seen_bits, 2, off)?
+            tt.scale = pull_f64_2(mut p, "textureTransform.scale must have 2 elements")?
+        } else if key_is(k, "texCoord") {
+            mark_known_key(mut seen_bits, 3, off)?
+            tt.tex_coord = .Some(pull_u64(mut p)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
     }
-    let rot = c.f64_or("rotation", 0.0) catch { b => fail wrap_json_bad(b) }
-    require_finite(rot, "textureTransform.rotation must be finite", c.offset())?
-    tt.rotation = rot
-    let sc_opt = c.opt_field("scale") catch { b => fail wrap_json_bad(b) }
-    if sc_opt is .Some(sc) {
-        let sv = parse_f64_vec(sc, 2)?
-        if sv.len() != 2 { fail Error.new(.InvalidValue, "textureTransform.scale must have 2 elements", sc.offset()) }
-        tt.scale = [sv[0], sv[1]]
-    }
-    tt.tex_coord = c.opt_u64("texCoord") catch { b => fail wrap_json_bad(b) }
+    unk.finish(src, obj_start, limits)?
     tt
 }
 
-fn opt_extensions_obj(c: std.json.Cursor, limits: Limits) -> Option<std.json.Cursor> fails { Error } {
-    let ext_opt = c.opt_field("extensions") catch { b => fail wrap_json_bad(b) }
-    let .Some(ec) = ext_opt else { return .None }
-    require_object(ec, "extensions must be an object")?
-    check_unique_keys(ec, limits)?
-    .Some(ec)
-}
-
-fn opt_texture_transform(c: std.json.Cursor, limits: Limits) -> Option<TextureTransform> fails { Error } {
-    let .Some(ec) = opt_extensions_obj(c, limits)? else { return .None }
-    let tt_opt = ec.opt_field("KHR_texture_transform") catch { b => fail wrap_json_bad(b) }
-    let .Some(tc) = tt_opt else { return .None }
-    .Some(parse_texture_transform(tc, limits)?)
-}
-
-fn parse_texture_info(c: std.json.Cursor, limits: Limits) -> TextureInfo fails { Error } {
-    require_object(c, "textureInfo must be an object")?
-    check_unique_keys(c, limits)?
-    let idx_opt = c.opt_u64("index") catch { b => fail wrap_json_bad(b) }
-    let .Some(index) = idx_opt else {
-        fail Error.new(.MissingField, "textureInfo missing index", c.offset())
+fn parse_tex_info_extensions_raw(raw: [u8], limits: Limits) -> Option<TextureTransform> fails { Error } {
+    let ep = std.json.Pull.new(raw)
+    let obj_start = ep.offset()
+    pull_enter_obj(mut ep)?
+    let transform: Option<TextureTransform> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = ep.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "KHR_texture_transform") {
+            mark_known_key(mut seen_bits, 0, off)?
+            transform = .Some(pull_texture_transform(mut ep, raw, limits)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut ep)?
+        }
+        count += 1
     }
-    let tex_coord = c.u64_or("texCoord", 0) catch { b => fail wrap_json_bad(b) }
-    let transform = opt_texture_transform(c, limits)?
-    let extensions_json = opt_raw_json(c, "extensions")?
-    let extras_json = opt_raw_json(c, "extras")?
+    unk.finish(raw, obj_start, limits)?
+    transform
+}
+
+fn pull_texture_info(mut p: std.json.Pull, src: [u8], limits: Limits) -> TextureInfo fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
+    let index_opt: Option<u64> = .None
+    let tex_coord: u64 = 0
+    let transform: Option<TextureTransform> = .None
+    let extensions_json: Option<str> = .None
+    let extras_json: Option<str> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "index") {
+            mark_known_key(mut seen_bits, 0, off)?
+            index_opt = .Some(pull_u64(mut p)?)
+        } else if key_is(k, "texCoord") {
+            mark_known_key(mut seen_bits, 1, off)?
+            tex_coord = pull_u64(mut p)?
+        } else if key_is(k, "extensions") {
+            mark_known_key(mut seen_bits, 2, off)?
+            let raw = pull_raw(mut p)?
+            transform = parse_tex_info_extensions_raw(raw, limits)?
+            extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+        } else if key_is(k, "extras") {
+            mark_known_key(mut seen_bits, 3, off)?
+            extras_json = .Some(pull_raw_str(mut p, off)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
+    }
+    unk.finish(src, obj_start, limits)?
+    let .Some(index) = index_opt else {
+        fail Error.new(.MissingField, "textureInfo missing index", obj_start)
+    }
     TextureInfo { index, tex_coord, transform, extensions_json, extras_json }
 }
 
-fn parse_root_extensions(root: std.json.Cursor, limits: Limits) -> (Vec<Light>, Vec<MaterialVariant>) fails { Error } {
+fn pull_normal_texture_info(mut p: std.json.Pull, src: [u8], limits: Limits, scale_err: str) -> NormalTextureInfo fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
+    let index_opt: Option<u64> = .None
+    let tex_coord: u64 = 0
+    let scale: f64 = 1.0
+    let transform: Option<TextureTransform> = .None
+    let extensions_json: Option<str> = .None
+    let extras_json: Option<str> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "index") {
+            mark_known_key(mut seen_bits, 0, off)?
+            index_opt = .Some(pull_u64(mut p)?)
+        } else if key_is(k, "texCoord") {
+            mark_known_key(mut seen_bits, 1, off)?
+            tex_coord = pull_u64(mut p)?
+        } else if key_is(k, "scale") {
+            mark_known_key(mut seen_bits, 2, off)?
+            scale = pull_f64(mut p)?
+            require_finite(scale, scale_err, off)?
+        } else if key_is(k, "extensions") {
+            mark_known_key(mut seen_bits, 3, off)?
+            let raw = pull_raw(mut p)?
+            transform = parse_tex_info_extensions_raw(raw, limits)?
+            extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+        } else if key_is(k, "extras") {
+            mark_known_key(mut seen_bits, 4, off)?
+            extras_json = .Some(pull_raw_str(mut p, off)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
+    }
+    unk.finish(src, obj_start, limits)?
+    let .Some(index) = index_opt else {
+        fail Error.new(.MissingField, "textureInfo missing index", obj_start)
+    }
+    NormalTextureInfo { index, tex_coord, scale, transform, extensions_json, extras_json }
+}
+
+fn pull_occlusion_texture_info(mut p: std.json.Pull, src: [u8], limits: Limits) -> OcclusionTextureInfo fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
+    let index_opt: Option<u64> = .None
+    let tex_coord: u64 = 0
+    let strength: f64 = 1.0
+    let transform: Option<TextureTransform> = .None
+    let extensions_json: Option<str> = .None
+    let extras_json: Option<str> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "index") {
+            mark_known_key(mut seen_bits, 0, off)?
+            index_opt = .Some(pull_u64(mut p)?)
+        } else if key_is(k, "texCoord") {
+            mark_known_key(mut seen_bits, 1, off)?
+            tex_coord = pull_u64(mut p)?
+        } else if key_is(k, "strength") {
+            mark_known_key(mut seen_bits, 2, off)?
+            strength = pull_f64(mut p)?
+            require_finite(strength, "occlusionTexture.strength must be finite", off)?
+        } else if key_is(k, "extensions") {
+            mark_known_key(mut seen_bits, 3, off)?
+            let raw = pull_raw(mut p)?
+            transform = parse_tex_info_extensions_raw(raw, limits)?
+            extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+        } else if key_is(k, "extras") {
+            mark_known_key(mut seen_bits, 4, off)?
+            extras_json = .Some(pull_raw_str(mut p, off)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
+    }
+    unk.finish(src, obj_start, limits)?
+    let .Some(index) = index_opt else {
+        fail Error.new(.MissingField, "textureInfo missing index", obj_start)
+    }
+    OcclusionTextureInfo { index, tex_coord, strength, transform, extensions_json, extras_json }
+}
+
+fn pull_light(mut ep: std.json.Pull, raw: [u8], limits: Limits) -> Light fails { Error } {
+    let obj_start = ep.offset()
+    pull_enter_obj(mut ep)?
+    let name: Option<str> = .None
+    let color: [f64; 3] = [1.0, 1.0, 1.0]
+    let intensity: f64 = 1.0
+    let range: Option<f64> = .None
+    let ltype_opt: Option<str> = .None
+    let spot_opt: Option<(f64, f64)> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = ep.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "name") {
+            mark_known_key(mut seen_bits, 0, off)?
+            name = .Some(pull_str(mut ep)?)
+        } else if key_is(k, "color") {
+            mark_known_key(mut seen_bits, 1, off)?
+            color = pull_f64_3(mut ep, "light.color must have 3 elements")?
+        } else if key_is(k, "intensity") {
+            mark_known_key(mut seen_bits, 2, off)?
+            intensity = pull_f64(mut ep)?
+            require_finite(intensity, "light.intensity must be finite", off)?
+        } else if key_is(k, "range") {
+            mark_known_key(mut seen_bits, 3, off)?
+            let r = pull_f64(mut ep)?
+            require_finite(r, "light.range must be finite", off)?
+            if r <= 0.0 { fail Error.new(.InvalidValue, "light.range must be > 0", off) }
+            range = .Some(r)
+        } else if key_is(k, "type") {
+            mark_known_key(mut seen_bits, 4, off)?
+            ltype_opt = .Some(pull_str(mut ep)?)
+        } else if key_is(k, "spot") {
+            mark_known_key(mut seen_bits, 5, off)?
+            let sp_start = ep.offset()
+            pull_enter_obj(mut ep)?
+            let inner: f64 = 0.0
+            let outer: f64 = 0.7853981633974483
+            let sseen: u64 = 0
+            let sunk = UnkTracker.new()
+            let scount: u64 = 0
+            loop {
+                let snext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(sk) = snext else { break }
+                let soff = ep.offset()
+                check_limit(scount, limits, "object has too many keys", soff)?
+                if key_is(sk, "innerConeAngle") {
+                    mark_known_key(mut sseen, 0, soff)?
+                    inner = pull_f64(mut ep)?
+                    require_finite(inner, "light.spot.innerConeAngle must be finite", soff)?
+                } else if key_is(sk, "outerConeAngle") {
+                    mark_known_key(mut sseen, 1, soff)?
+                    outer = pull_f64(mut ep)?
+                    require_finite(outer, "light.spot.outerConeAngle must be finite", soff)?
+                } else {
+                    sunk.record(sk, soff)?
+                    pull_skip(mut ep)?
+                }
+                scount += 1
+            }
+            sunk.finish(raw, sp_start, limits)?
+            spot_opt = .Some((inner, outer))
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut ep)?
+        }
+        count += 1
+    }
+    unk.finish(raw, obj_start, limits)?
+    let .Some(ltype) = ltype_opt else { fail Error.new(.MissingField, "light missing type", obj_start) }
+    let kind: LightKind = match ltype {
+        "directional" => .Directional,
+        "point" => .Point,
+        "spot" => {
+            let .Some((inner_cone_angle, outer_cone_angle)) = spot_opt else {
+                fail Error.new(.MissingField, "spot light missing required spot object", obj_start)
+            }
+            .Spot { inner_cone_angle, outer_cone_angle }
+        },
+        _ => fail Error.new(.InvalidValue, "unsupported KHR_lights_punctual light type", obj_start),
+    }
+    Light { name, color, intensity, range, kind }
+}
+
+fn parse_root_extensions_raw(raw: [u8], limits: Limits) -> (Vec<Light>, Vec<MaterialVariant>) fails { Error } {
     let lights: Vec<Light> = []
     let variants: Vec<MaterialVariant> = []
-    let .Some(ec) = opt_extensions_obj(root, limits)? else { return (lights, variants) }
-
-    let lp_opt = ec.opt_field("KHR_lights_punctual") catch { b => fail wrap_json_bad(b) }
-    if lp_opt is .Some(lpc) {
-        require_object(lpc, "KHR_lights_punctual must be an object")?
-        check_unique_keys(lpc, limits)?
-        let larr_opt = lpc.opt_field("lights") catch { b => fail wrap_json_bad(b) }
-        let .Some(larr) = larr_opt else {
-            fail Error.new(.MissingField, "KHR_lights_punctual missing required lights array", lpc.offset())
-        }
-        require_array(larr, "KHR_lights_punctual.lights must be an array")?
-        let cur = larr
-        loop {
-            let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-            let .Some(item) = next else { break }
-            check_limit(lights.len(), limits, "too many lights", item.offset())?
-            require_object(item, "light entry must be an object")?
-            check_unique_keys(item, limits)?
-            let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-            let color: [f64; 3] = [1.0, 1.0, 1.0]
-            let col_opt = item.opt_field("color") catch { b => fail wrap_json_bad(b) }
-            if col_opt is .Some(cc) {
-                let cv = parse_f64_vec(cc, 3)?
-                if cv.len() != 3 { fail Error.new(.InvalidValue, "light.color must have 3 elements", cc.offset()) }
-                color = [cv[0], cv[1], cv[2]]
-            }
-            let intensity = item.f64_or("intensity", 1.0) catch { b => fail wrap_json_bad(b) }
-            require_finite(intensity, "light.intensity must be finite", item.offset())?
-            let range = item.opt_f64("range") catch { b => fail wrap_json_bad(b) }
-            if range is .Some(r) {
-                require_finite(r, "light.range must be finite", item.offset())?
-                if r <= 0.0 { fail Error.new(.InvalidValue, "light.range must be > 0", item.offset()) }
-            }
-            let ltype_opt = item.opt_str("type") catch { b => fail wrap_json_bad(b) }
-            let .Some(ltype) = ltype_opt else { fail Error.new(.MissingField, "light missing type", item.offset()) }
-            let kind: LightKind = match ltype {
-                "directional" => .Directional,
-                "point" => .Point,
-                "spot" => {
-                    let sp_opt = item.opt_field("spot") catch { b => fail wrap_json_bad(b) }
-                    let .Some(spc) = sp_opt else {
-                        fail Error.new(.MissingField, "spot light missing required spot object", item.offset())
+    let ep = std.json.Pull.new(raw)
+    let root_start = ep.offset()
+    pull_enter_obj(mut ep)?
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = ep.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "KHR_lights_punctual") {
+            mark_known_key(mut seen_bits, 0, off)?
+            let lp_start = ep.offset()
+            pull_enter_obj(mut ep)?
+            let has_lights = false
+            let lights_off = lp_start
+            let lseen: u64 = 0
+            let lunk = UnkTracker.new()
+            let lcount: u64 = 0
+            loop {
+                let lnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(lk) = lnext else { break }
+                let loff = ep.offset()
+                check_limit(lcount, limits, "object has too many keys", loff)?
+                if key_is(lk, "lights") {
+                    mark_known_key(mut lseen, 0, loff)?
+                    has_lights = true
+                    lights_off = loff
+                    pull_enter_arr(mut ep)?
+                    loop {
+                        let anext = ep.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                        if anext is .None { break }
+                        check_limit(lights.len(), limits, "too many lights", ep.offset())?
+                        lights.push(pull_light(mut ep, raw, limits)?)
                     }
-                    require_object(spc, "light.spot must be an object")?
-                    check_unique_keys(spc, limits)?
-                    let inner = spc.f64_or("innerConeAngle", 0.0) catch { b => fail wrap_json_bad(b) }
-                    let outer = spc.f64_or("outerConeAngle", 0.7853981633974483) catch { b => fail wrap_json_bad(b) }
-                    require_finite(inner, "light.spot.innerConeAngle must be finite", spc.offset())?
-                    require_finite(outer, "light.spot.outerConeAngle must be finite", spc.offset())?
-                    .Spot { inner_cone_angle: inner, outer_cone_angle: outer }
-                },
-                _ => fail Error.new(.InvalidValue, "unsupported KHR_lights_punctual light type", item.offset()),
+                } else {
+                    lunk.record(lk, loff)?
+                    pull_skip(mut ep)?
+                }
+                lcount += 1
             }
-            lights.push(Light { name, color, intensity, range, kind })
+            lunk.finish(raw, lp_start, limits)?
+            if !has_lights {
+                fail Error.new(.MissingField, "KHR_lights_punctual missing required lights array", lp_start)
+            }
+            require_non_empty(lights.len(), "KHR_lights_punctual.lights must not be empty", lights_off)?
+        } else if key_is(k, "KHR_materials_variants") {
+            mark_known_key(mut seen_bits, 1, off)?
+            let mv_start = ep.offset()
+            pull_enter_obj(mut ep)?
+            let has_vars = false
+            let vars_off = mv_start
+            let mseen: u64 = 0
+            let munk = UnkTracker.new()
+            let mcount: u64 = 0
+            loop {
+                let mnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(mk) = mnext else { break }
+                let moff = ep.offset()
+                check_limit(mcount, limits, "object has too many keys", moff)?
+                if key_is(mk, "variants") {
+                    mark_known_key(mut mseen, 0, moff)?
+                    has_vars = true
+                    vars_off = moff
+                    pull_enter_arr(mut ep)?
+                    loop {
+                        let anext = ep.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                        if anext is .None { break }
+                        let v_start = ep.offset()
+                        check_limit(variants.len(), limits, "too many material variants", v_start)?
+                        pull_enter_obj(mut ep)?
+                        let nm_opt: Option<str> = .None
+                        let vseen: u64 = 0
+                        let vunk = UnkTracker.new()
+                        let vcount: u64 = 0
+                        loop {
+                            let vnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                            let .Some(vk) = vnext else { break }
+                            let voff = ep.offset()
+                            check_limit(vcount, limits, "object has too many keys", voff)?
+                            if key_is(vk, "name") {
+                                mark_known_key(mut vseen, 0, voff)?
+                                nm_opt = .Some(pull_str(mut ep)?)
+                            } else {
+                                vunk.record(vk, voff)?
+                                pull_skip(mut ep)?
+                            }
+                            vcount += 1
+                        }
+                        vunk.finish(raw, v_start, limits)?
+                        let .Some(name) = nm_opt else { fail Error.new(.MissingField, "variant missing name", v_start) }
+                        variants.push(MaterialVariant { name })
+                    }
+                } else {
+                    munk.record(mk, moff)?
+                    pull_skip(mut ep)?
+                }
+                mcount += 1
+            }
+            munk.finish(raw, mv_start, limits)?
+            if !has_vars {
+                fail Error.new(.MissingField, "KHR_materials_variants missing required variants array", mv_start)
+            }
+            require_non_empty(variants.len(), "KHR_materials_variants.variants must not be empty", vars_off)?
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut ep)?
         }
-        require_non_empty(lights.len(), "KHR_lights_punctual.lights must not be empty", larr.offset())?
+        count += 1
     }
-
-    let mv_opt = ec.opt_field("KHR_materials_variants") catch { b => fail wrap_json_bad(b) }
-    if mv_opt is .Some(mvc) {
-        require_object(mvc, "KHR_materials_variants must be an object")?
-        check_unique_keys(mvc, limits)?
-        let varr_opt = mvc.opt_field("variants") catch { b => fail wrap_json_bad(b) }
-        let .Some(varr) = varr_opt else {
-            fail Error.new(.MissingField, "KHR_materials_variants missing required variants array", mvc.offset())
-        }
-        require_array(varr, "KHR_materials_variants.variants must be an array")?
-        let cur = varr
-        loop {
-            let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-            let .Some(item) = next else { break }
-            check_limit(variants.len(), limits, "too many material variants", item.offset())?
-            require_object(item, "variant entry must be an object")?
-            check_unique_keys(item, limits)?
-            let nm_opt = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-            let .Some(name) = nm_opt else { fail Error.new(.MissingField, "variant missing name", item.offset()) }
-            variants.push(MaterialVariant { name })
-        }
-        require_non_empty(variants.len(), "KHR_materials_variants.variants must not be empty", varr.offset())?
-    }
-
+    unk.finish(raw, root_start, limits)?
     (lights, variants)
 }
 
-fn parse_material_extensions(item: std.json.Cursor, limits: Limits) -> MaterialExtensions fails { Error } {
+fn parse_material_extensions_raw(raw: [u8], limits: Limits) -> MaterialExtensions fails { Error } {
     let me = MaterialExtensions.empty()
-    let .Some(ec) = opt_extensions_obj(item, limits)? else { return me }
-
-    let unlit_opt = ec.opt_field("KHR_materials_unlit") catch { b => fail wrap_json_bad(b) }
-    if unlit_opt is .Some(uc) {
-        require_object(uc, "KHR_materials_unlit must be an object")?
-        check_unique_keys(uc, limits)?
-        me.unlit = true
-    }
-
-    let es_opt = ec.opt_field("KHR_materials_emissive_strength") catch { b => fail wrap_json_bad(b) }
-    if es_opt is .Some(c) {
-        require_object(c, "KHR_materials_emissive_strength must be an object")?
-        check_unique_keys(c, limits)?
-        let v = c.f64_or("emissiveStrength", 1.0) catch { b => fail wrap_json_bad(b) }
-        require_finite(v, "emissiveStrength must be finite", c.offset())?
-        if v < 0.0 { fail Error.new(.InvalidValue, "emissiveStrength must be >= 0", c.offset()) }
-        me.emissive_strength = .Some(v)
-    }
-
-    let ior_opt = ec.opt_field("KHR_materials_ior") catch { b => fail wrap_json_bad(b) }
-    if ior_opt is .Some(c) {
-        require_object(c, "KHR_materials_ior must be an object")?
-        check_unique_keys(c, limits)?
-        let v = c.f64_or("ior", 1.5) catch { b => fail wrap_json_bad(b) }
-        require_finite(v, "ior must be finite", c.offset())?
-        me.ior = .Some(v)
-    }
-
-    let disp_opt = ec.opt_field("KHR_materials_dispersion") catch { b => fail wrap_json_bad(b) }
-    if disp_opt is .Some(c) {
-        require_object(c, "KHR_materials_dispersion must be an object")?
-        check_unique_keys(c, limits)?
-        let v = c.f64_or("dispersion", 0.0) catch { b => fail wrap_json_bad(b) }
-        require_finite(v, "dispersion must be finite", c.offset())?
-        me.dispersion = .Some(v)
-    }
-
-    let cc_opt = ec.opt_field("KHR_materials_clearcoat") catch { b => fail wrap_json_bad(b) }
-    if cc_opt is .Some(c) {
-        require_object(c, "KHR_materials_clearcoat must be an object")?
-        check_unique_keys(c, limits)?
-        let factor = c.f64_or("clearcoatFactor", 0.0) catch { b => fail wrap_json_bad(b) }
-        let tex_opt = c.opt_field("clearcoatTexture") catch { b => fail wrap_json_bad(b) }
-        let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        let roughness_factor = c.f64_or("clearcoatRoughnessFactor", 0.0) catch { b => fail wrap_json_bad(b) }
-        let rtex_opt = c.opt_field("clearcoatRoughnessTexture") catch { b => fail wrap_json_bad(b) }
-        let roughness_texture: Option<TextureInfo> = if rtex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        let ntex_opt = c.opt_field("clearcoatNormalTexture") catch { b => fail wrap_json_bad(b) }
-        let normal_texture: Option<NormalTextureInfo> = if ntex_opt is .Some(nc) {
-            let ti = parse_texture_info(nc, limits)?
-            let scale = nc.f64_or("scale", 1.0) catch { b => fail wrap_json_bad(b) }
-            require_finite(scale, "clearcoatNormalTexture.scale must be finite", nc.offset())?
-            .Some(NormalTextureInfo { index: ti.index, tex_coord: ti.tex_coord, scale, transform: ti.transform, extensions_json: ti.extensions_json, extras_json: ti.extras_json })
-        } else { .None }
-        me.clearcoat = .Some(Clearcoat { factor, texture, roughness_factor, roughness_texture, normal_texture })
-    }
-
-    let sh_opt = ec.opt_field("KHR_materials_sheen") catch { b => fail wrap_json_bad(b) }
-    if sh_opt is .Some(c) {
-        require_object(c, "KHR_materials_sheen must be an object")?
-        check_unique_keys(c, limits)?
-        let color_factor: [f64; 3] = [0.0, 0.0, 0.0]
-        let cf_opt = c.opt_field("sheenColorFactor") catch { b => fail wrap_json_bad(b) }
-        if cf_opt is .Some(cfc) {
-            let cv = parse_f64_vec(cfc, 3)?
-            if cv.len() != 3 { fail Error.new(.InvalidValue, "sheenColorFactor must have 3 elements", cfc.offset()) }
-            color_factor = [cv[0], cv[1], cv[2]]
+    let ep = std.json.Pull.new(raw)
+    let root_start = ep.offset()
+    pull_enter_obj(mut ep)?
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = ep.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "KHR_materials_unlit") {
+            mark_known_key(mut seen_bits, 0, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let uunk = UnkTracker.new()
+            let uc: u64 = 0
+            loop {
+                let un = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(uk) = un else { break }
+                let uo = ep.offset()
+                check_limit(uc, limits, "object has too many keys", uo)?
+                uunk.record(uk, uo)?
+                pull_skip(mut ep)?
+                uc += 1
+            }
+            uunk.finish(raw, s, limits)?
+            me.unlit = true
+        } else if key_is(k, "KHR_materials_emissive_strength") {
+            mark_known_key(mut seen_bits, 1, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let val: f64 = 1.0
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "emissiveStrength") {
+                    mark_known_key(mut es, 0, eo)?
+                    val = pull_f64(mut ep)?
+                    require_finite(val, "emissiveStrength must be finite", eo)?
+                    if val < 0.0 { fail Error.new(.InvalidValue, "emissiveStrength must be >= 0", eo) }
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.emissive_strength = .Some(val)
+        } else if key_is(k, "KHR_materials_ior") {
+            mark_known_key(mut seen_bits, 2, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let val: f64 = 1.5
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "ior") {
+                    mark_known_key(mut es, 0, eo)?
+                    val = pull_f64(mut ep)?
+                    require_finite(val, "ior must be finite", eo)?
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.ior = .Some(val)
+        } else if key_is(k, "KHR_materials_dispersion") {
+            mark_known_key(mut seen_bits, 3, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let val: f64 = 0.0
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "dispersion") {
+                    mark_known_key(mut es, 0, eo)?
+                    val = pull_f64(mut ep)?
+                    require_finite(val, "dispersion must be finite", eo)?
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.dispersion = .Some(val)
+        } else if key_is(k, "KHR_materials_clearcoat") {
+            mark_known_key(mut seen_bits, 4, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let factor: f64 = 0.0
+            let texture: Option<TextureInfo> = .None
+            let roughness_factor: f64 = 0.0
+            let roughness_texture: Option<TextureInfo> = .None
+            let normal_texture: Option<NormalTextureInfo> = .None
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "clearcoatFactor") {
+                    mark_known_key(mut es, 0, eo)?
+                    factor = pull_f64(mut ep)?
+                } else if key_is(ek, "clearcoatTexture") {
+                    mark_known_key(mut es, 1, eo)?
+                    texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else if key_is(ek, "clearcoatRoughnessFactor") {
+                    mark_known_key(mut es, 2, eo)?
+                    roughness_factor = pull_f64(mut ep)?
+                } else if key_is(ek, "clearcoatRoughnessTexture") {
+                    mark_known_key(mut es, 3, eo)?
+                    roughness_texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else if key_is(ek, "clearcoatNormalTexture") {
+                    mark_known_key(mut es, 4, eo)?
+                    normal_texture = .Some(pull_normal_texture_info(mut ep, raw, limits, "clearcoatNormalTexture.scale must be finite")?)
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.clearcoat = .Some(Clearcoat { factor, texture, roughness_factor, roughness_texture, normal_texture })
+        } else if key_is(k, "KHR_materials_sheen") {
+            mark_known_key(mut seen_bits, 5, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let color_factor: [f64; 3] = [0.0, 0.0, 0.0]
+            let color_texture: Option<TextureInfo> = .None
+            let roughness_factor: f64 = 0.0
+            let roughness_texture: Option<TextureInfo> = .None
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "sheenColorFactor") {
+                    mark_known_key(mut es, 0, eo)?
+                    color_factor = pull_f64_3(mut ep, "sheenColorFactor must have 3 elements")?
+                } else if key_is(ek, "sheenColorTexture") {
+                    mark_known_key(mut es, 1, eo)?
+                    color_texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else if key_is(ek, "sheenRoughnessFactor") {
+                    mark_known_key(mut es, 2, eo)?
+                    roughness_factor = pull_f64(mut ep)?
+                } else if key_is(ek, "sheenRoughnessTexture") {
+                    mark_known_key(mut es, 3, eo)?
+                    roughness_texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.sheen = .Some(Sheen { color_factor, color_texture, roughness_factor, roughness_texture })
+        } else if key_is(k, "KHR_materials_specular") {
+            mark_known_key(mut seen_bits, 6, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let factor: f64 = 1.0
+            let texture: Option<TextureInfo> = .None
+            let color_factor: [f64; 3] = [1.0, 1.0, 1.0]
+            let color_texture: Option<TextureInfo> = .None
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "specularFactor") {
+                    mark_known_key(mut es, 0, eo)?
+                    factor = pull_f64(mut ep)?
+                } else if key_is(ek, "specularTexture") {
+                    mark_known_key(mut es, 1, eo)?
+                    texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else if key_is(ek, "specularColorFactor") {
+                    mark_known_key(mut es, 2, eo)?
+                    color_factor = pull_f64_3(mut ep, "specularColorFactor must have 3 elements")?
+                } else if key_is(ek, "specularColorTexture") {
+                    mark_known_key(mut es, 3, eo)?
+                    color_texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.specular = .Some(Specular { factor, texture, color_factor, color_texture })
+        } else if key_is(k, "KHR_materials_transmission") {
+            mark_known_key(mut seen_bits, 7, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let factor: f64 = 0.0
+            let texture: Option<TextureInfo> = .None
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "transmissionFactor") {
+                    mark_known_key(mut es, 0, eo)?
+                    factor = pull_f64(mut ep)?
+                } else if key_is(ek, "transmissionTexture") {
+                    mark_known_key(mut es, 1, eo)?
+                    texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.transmission = .Some(Transmission { factor, texture })
+        } else if key_is(k, "KHR_materials_volume") {
+            mark_known_key(mut seen_bits, 8, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let thickness_factor: f64 = 0.0
+            let thickness_texture: Option<TextureInfo> = .None
+            let attenuation_distance: Option<f64> = .None
+            let attenuation_color: [f64; 3] = [1.0, 1.0, 1.0]
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "thicknessFactor") {
+                    mark_known_key(mut es, 0, eo)?
+                    thickness_factor = pull_f64(mut ep)?
+                } else if key_is(ek, "thicknessTexture") {
+                    mark_known_key(mut es, 1, eo)?
+                    thickness_texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else if key_is(ek, "attenuationDistance") {
+                    mark_known_key(mut es, 2, eo)?
+                    let ad = pull_f64(mut ep)?
+                    require_finite(ad, "attenuationDistance must be finite", eo)?
+                    attenuation_distance = .Some(ad)
+                } else if key_is(ek, "attenuationColor") {
+                    mark_known_key(mut es, 3, eo)?
+                    attenuation_color = pull_f64_3(mut ep, "attenuationColor must have 3 elements")?
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.volume = .Some(Volume { thickness_factor, thickness_texture, attenuation_distance, attenuation_color })
+        } else if key_is(k, "KHR_materials_iridescence") {
+            mark_known_key(mut seen_bits, 9, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let factor: f64 = 0.0
+            let texture: Option<TextureInfo> = .None
+            let ior: f64 = 1.3
+            let thickness_min: f64 = 100.0
+            let thickness_max: f64 = 400.0
+            let thickness_texture: Option<TextureInfo> = .None
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "iridescenceFactor") {
+                    mark_known_key(mut es, 0, eo)?
+                    factor = pull_f64(mut ep)?
+                } else if key_is(ek, "iridescenceTexture") {
+                    mark_known_key(mut es, 1, eo)?
+                    texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else if key_is(ek, "iridescenceIor") {
+                    mark_known_key(mut es, 2, eo)?
+                    ior = pull_f64(mut ep)?
+                } else if key_is(ek, "iridescenceThicknessMinimum") {
+                    mark_known_key(mut es, 3, eo)?
+                    thickness_min = pull_f64(mut ep)?
+                    require_finite(thickness_min, "iridescenceThicknessMinimum must be finite", eo)?
+                } else if key_is(ek, "iridescenceThicknessMaximum") {
+                    mark_known_key(mut es, 4, eo)?
+                    thickness_max = pull_f64(mut ep)?
+                    require_finite(thickness_max, "iridescenceThicknessMaximum must be finite", eo)?
+                } else if key_is(ek, "iridescenceThicknessTexture") {
+                    mark_known_key(mut es, 5, eo)?
+                    thickness_texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.iridescence = .Some(Iridescence { factor, texture, ior, thickness_min, thickness_max, thickness_texture })
+        } else if key_is(k, "KHR_materials_anisotropy") {
+            mark_known_key(mut seen_bits, 10, off)?
+            let s = ep.offset()
+            pull_enter_obj(mut ep)?
+            let strength: f64 = 0.0
+            let rotation: f64 = 0.0
+            let texture: Option<TextureInfo> = .None
+            let es: u64 = 0
+            let eu = UnkTracker.new()
+            let ec: u64 = 0
+            loop {
+                let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ek) = en else { break }
+                let eo = ep.offset()
+                check_limit(ec, limits, "object has too many keys", eo)?
+                if key_is(ek, "anisotropyStrength") {
+                    mark_known_key(mut es, 0, eo)?
+                    strength = pull_f64(mut ep)?
+                } else if key_is(ek, "anisotropyRotation") {
+                    mark_known_key(mut es, 1, eo)?
+                    rotation = pull_f64(mut ep)?
+                } else if key_is(ek, "anisotropyTexture") {
+                    mark_known_key(mut es, 2, eo)?
+                    texture = .Some(pull_texture_info(mut ep, raw, limits)?)
+                } else {
+                    eu.record(ek, eo)?
+                    pull_skip(mut ep)?
+                }
+                ec += 1
+            }
+            eu.finish(raw, s, limits)?
+            me.anisotropy = .Some(Anisotropy { strength, rotation, texture })
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut ep)?
         }
-        let ctex_opt = c.opt_field("sheenColorTexture") catch { b => fail wrap_json_bad(b) }
-        let color_texture: Option<TextureInfo> = if ctex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        let roughness_factor = c.f64_or("sheenRoughnessFactor", 0.0) catch { b => fail wrap_json_bad(b) }
-        let rtex_opt = c.opt_field("sheenRoughnessTexture") catch { b => fail wrap_json_bad(b) }
-        let roughness_texture: Option<TextureInfo> = if rtex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        me.sheen = .Some(Sheen { color_factor, color_texture, roughness_factor, roughness_texture })
+        count += 1
     }
-
-    let sp_opt = ec.opt_field("KHR_materials_specular") catch { b => fail wrap_json_bad(b) }
-    if sp_opt is .Some(c) {
-        require_object(c, "KHR_materials_specular must be an object")?
-        check_unique_keys(c, limits)?
-        let factor = c.f64_or("specularFactor", 1.0) catch { b => fail wrap_json_bad(b) }
-        let tex_opt = c.opt_field("specularTexture") catch { b => fail wrap_json_bad(b) }
-        let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        let color_factor: [f64; 3] = [1.0, 1.0, 1.0]
-        let cf_opt = c.opt_field("specularColorFactor") catch { b => fail wrap_json_bad(b) }
-        if cf_opt is .Some(cfc) {
-            let cv = parse_f64_vec(cfc, 3)?
-            if cv.len() != 3 { fail Error.new(.InvalidValue, "specularColorFactor must have 3 elements", cfc.offset()) }
-            color_factor = [cv[0], cv[1], cv[2]]
-        }
-        let ctex_opt = c.opt_field("specularColorTexture") catch { b => fail wrap_json_bad(b) }
-        let color_texture: Option<TextureInfo> = if ctex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        me.specular = .Some(Specular { factor, texture, color_factor, color_texture })
-    }
-
-    let tr_opt = ec.opt_field("KHR_materials_transmission") catch { b => fail wrap_json_bad(b) }
-    if tr_opt is .Some(c) {
-        require_object(c, "KHR_materials_transmission must be an object")?
-        check_unique_keys(c, limits)?
-        let factor = c.f64_or("transmissionFactor", 0.0) catch { b => fail wrap_json_bad(b) }
-        let tex_opt = c.opt_field("transmissionTexture") catch { b => fail wrap_json_bad(b) }
-        let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        me.transmission = .Some(Transmission { factor, texture })
-    }
-
-    let vl_opt = ec.opt_field("KHR_materials_volume") catch { b => fail wrap_json_bad(b) }
-    if vl_opt is .Some(c) {
-        require_object(c, "KHR_materials_volume must be an object")?
-        check_unique_keys(c, limits)?
-        let thickness_factor = c.f64_or("thicknessFactor", 0.0) catch { b => fail wrap_json_bad(b) }
-        let ttex_opt = c.opt_field("thicknessTexture") catch { b => fail wrap_json_bad(b) }
-        let thickness_texture: Option<TextureInfo> = if ttex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        let attenuation_distance = c.opt_f64("attenuationDistance") catch { b => fail wrap_json_bad(b) }
-        if attenuation_distance is .Some(ad) {
-            require_finite(ad, "attenuationDistance must be finite", c.offset())?
-        }
-        let attenuation_color: [f64; 3] = [1.0, 1.0, 1.0]
-        let ac_opt = c.opt_field("attenuationColor") catch { b => fail wrap_json_bad(b) }
-        if ac_opt is .Some(acc) {
-            let cv = parse_f64_vec(acc, 3)?
-            if cv.len() != 3 { fail Error.new(.InvalidValue, "attenuationColor must have 3 elements", acc.offset()) }
-            attenuation_color = [cv[0], cv[1], cv[2]]
-        }
-        me.volume = .Some(Volume { thickness_factor, thickness_texture, attenuation_distance, attenuation_color })
-    }
-
-    let ir_opt = ec.opt_field("KHR_materials_iridescence") catch { b => fail wrap_json_bad(b) }
-    if ir_opt is .Some(c) {
-        require_object(c, "KHR_materials_iridescence must be an object")?
-        check_unique_keys(c, limits)?
-        let factor = c.f64_or("iridescenceFactor", 0.0) catch { b => fail wrap_json_bad(b) }
-        let tex_opt = c.opt_field("iridescenceTexture") catch { b => fail wrap_json_bad(b) }
-        let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        let ior = c.f64_or("iridescenceIor", 1.3) catch { b => fail wrap_json_bad(b) }
-        let thickness_min = c.f64_or("iridescenceThicknessMinimum", 100.0) catch { b => fail wrap_json_bad(b) }
-        let thickness_max = c.f64_or("iridescenceThicknessMaximum", 400.0) catch { b => fail wrap_json_bad(b) }
-        require_finite(thickness_min, "iridescenceThicknessMinimum must be finite", c.offset())?
-        require_finite(thickness_max, "iridescenceThicknessMaximum must be finite", c.offset())?
-        let ttex_opt = c.opt_field("iridescenceThicknessTexture") catch { b => fail wrap_json_bad(b) }
-        let thickness_texture: Option<TextureInfo> = if ttex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        me.iridescence = .Some(Iridescence { factor, texture, ior, thickness_min, thickness_max, thickness_texture })
-    }
-
-    let an_opt = ec.opt_field("KHR_materials_anisotropy") catch { b => fail wrap_json_bad(b) }
-    if an_opt is .Some(c) {
-        require_object(c, "KHR_materials_anisotropy must be an object")?
-        check_unique_keys(c, limits)?
-        let strength = c.f64_or("anisotropyStrength", 0.0) catch { b => fail wrap_json_bad(b) }
-        let rotation = c.f64_or("anisotropyRotation", 0.0) catch { b => fail wrap_json_bad(b) }
-        let tex_opt = c.opt_field("anisotropyTexture") catch { b => fail wrap_json_bad(b) }
-        let texture: Option<TextureInfo> = if tex_opt is .Some(tc) { .Some(parse_texture_info(tc, limits)?) } else { .None }
-        me.anisotropy = .Some(Anisotropy { strength, rotation, texture })
-    }
-
+    unk.finish(raw, root_start, limits)?
     me
 }
 
-fn parse_asset(root: std.json.Cursor, limits: Limits) -> Asset fails { Error } {
-    let opt = root.opt_field("asset") catch { b => fail wrap_json_bad(b) }
-    let .Some(c) = opt else { fail Error.new(.MissingField, "missing required top-level asset object", root.offset()) }
-    require_object(c, "asset must be an object")?
-    check_unique_keys(c, limits)?
-    let ver_opt = c.opt_str("version") catch { b => fail wrap_json_bad(b) }
-    let .Some(version) = ver_opt else { fail Error.new(.MissingField, "missing required asset.version", c.offset()) }
-    if !is_valid_gltf2_version(version) {
-        fail Error.new(.UnsupportedVersion, "only glTF 2.x assets are supported", c.offset())
+fn pull_asset(mut p: std.json.Pull, src: [u8], limits: Limits) -> Asset fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
+    let ver_opt: Option<str> = .None
+    let generator: Option<str> = .None
+    let copyright: Option<str> = .None
+    let min_version: Option<str> = .None
+    let extensions_json: Option<str> = .None
+    let extras_json: Option<str> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+    loop {
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "version") {
+            mark_known_key(mut seen_bits, 0, off)?
+            ver_opt = .Some(pull_str(mut p)?)
+        } else if key_is(k, "generator") {
+            mark_known_key(mut seen_bits, 1, off)?
+            generator = .Some(pull_str(mut p)?)
+        } else if key_is(k, "copyright") {
+            mark_known_key(mut seen_bits, 2, off)?
+            copyright = .Some(pull_str(mut p)?)
+        } else if key_is(k, "minVersion") {
+            mark_known_key(mut seen_bits, 3, off)?
+            min_version = .Some(pull_str(mut p)?)
+        } else if key_is(k, "extensions") {
+            mark_known_key(mut seen_bits, 4, off)?
+            extensions_json = .Some(pull_raw_str(mut p, off)?)
+        } else if key_is(k, "extras") {
+            mark_known_key(mut seen_bits, 5, off)?
+            extras_json = .Some(pull_raw_str(mut p, off)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
     }
-    let generator = c.opt_str("generator") catch { b => fail wrap_json_bad(b) }
-    let copyright = c.opt_str("copyright") catch { b => fail wrap_json_bad(b) }
-    let min_version = c.opt_str("minVersion") catch { b => fail wrap_json_bad(b) }
-    let extensions_json = opt_raw_json(c, "extensions")?
-    let extras_json = opt_raw_json(c, "extras")?
+    unk.finish(src, obj_start, limits)?
+    let .Some(version) = ver_opt else { fail Error.new(.MissingField, "missing required asset.version", obj_start) }
+    if !is_valid_gltf2_version(version) {
+        fail Error.new(.UnsupportedVersion, "only glTF 2.x assets are supported", obj_start)
+    }
     Asset { version, generator, copyright, min_version, extensions_json, extras_json }
 }
 
-fn parse_buffers(root: std.json.Cursor, limits: Limits) -> Vec<Buffer> fails { Error } {
+fn pull_buffers(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Buffer> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Buffer> = []
-    let opt = root.opt_field("buffers") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "buffers must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many buffers", item.offset())?
-        require_object(item, "buffer entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let bl_opt = item.opt_u64("byteLength") catch { b => fail wrap_json_bad(b) }
-        let .Some(byte_length) = bl_opt else { fail Error.new(.MissingField, "buffer missing byteLength", item.offset()) }
-        let uri = item.opt_str("uri") catch { b => fail wrap_json_bad(b) }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many buffers", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let bl_opt: Option<u64> = .None
+        let uri: Option<str> = .None
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "byteLength") {
+                mark_known_key(mut seen_bits, 1, off)?
+                bl_opt = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "uri") {
+                mark_known_key(mut seen_bits, 2, off)?
+                uri = .Some(pull_str(mut p)?)
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 3, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
+        let .Some(byte_length) = bl_opt else { fail Error.new(.MissingField, "buffer missing byteLength", obj_start) }
         out.push(Buffer { name, byte_length, uri, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "buffers must not be empty", arr.offset())?
+    require_non_empty(out.len(), "buffers must not be empty", arr_off)?
     out
 }
 
-fn parse_buffer_views(root: std.json.Cursor, limits: Limits) -> Vec<BufferView> fails { Error } {
-    let out: Vec<BufferView> = []
-    let opt = root.opt_field("bufferViews") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "bufferViews must be an array")?
-    let cur = arr
+fn pull_meshopt_obj(mut ep: std.json.Pull, raw: [u8], limits: Limits) -> MeshoptCompression fails { Error } {
+    let obj_start = ep.offset()
+    pull_enter_obj(mut ep)?
+    let mb_opt: Option<u64> = .None
+    let mbo: u64 = 0
+    let mbl_opt: Option<u64> = .None
+    let mbs_opt: Option<u64> = .None
+    let mc_opt: Option<u64> = .None
+    let mm_opt: Option<str> = .None
+    let mf: Option<str> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many bufferViews", item.offset())?
-        require_object(item, "bufferView entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let buf_opt = item.opt_u64("buffer") catch { b => fail wrap_json_bad(b) }
-        let .Some(buffer) = buf_opt else { fail Error.new(.MissingField, "bufferView missing buffer", item.offset()) }
-        let byte_offset = item.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
-        let bl_opt = item.opt_u64("byteLength") catch { b => fail wrap_json_bad(b) }
-        let .Some(byte_length) = bl_opt else { fail Error.new(.MissingField, "bufferView missing byteLength", item.offset()) }
-        let byte_stride = item.opt_u64("byteStride") catch { b => fail wrap_json_bad(b) }
-        let target = item.opt_u64("target") catch { b => fail wrap_json_bad(b) }
-        let meshopt: Option<MeshoptCompression> = .None
-        if opt_extensions_obj(item, limits)? is .Some(ec) {
-            let mo_ext = ec.opt_field("EXT_meshopt_compression") catch { b => fail wrap_json_bad(b) }
-            let mo_khr = ec.opt_field("KHR_meshopt_compression") catch { b => fail wrap_json_bad(b) }
-            if mo_ext is .Some(_) && mo_khr is .Some(_) {
-                fail Error.new(.InvalidValue, "bufferView cannot specify both EXT_meshopt_compression and KHR_meshopt_compression", item.offset())
-            }
-            let mo_opt = if mo_ext is .Some(_) { mo_ext } else { mo_khr }
-            if mo_opt is .Some(moc) {
-                require_object(moc, "meshopt_compression must be an object")?
-                check_unique_keys(moc, limits)?
-                let mb_opt = moc.opt_u64("buffer") catch { b => fail wrap_json_bad(b) }
-                let .Some(mb) = mb_opt else { fail Error.new(.MissingField, "meshopt missing buffer", moc.offset()) }
-                let mbo = moc.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
-                let mbl_opt = moc.opt_u64("byteLength") catch { b => fail wrap_json_bad(b) }
-                let .Some(mbl) = mbl_opt else { fail Error.new(.MissingField, "meshopt missing byteLength", moc.offset()) }
-                let mbs_opt = moc.opt_u64("byteStride") catch { b => fail wrap_json_bad(b) }
-                let .Some(mbs) = mbs_opt else { fail Error.new(.MissingField, "meshopt missing byteStride", moc.offset()) }
-                let mc_opt = moc.opt_u64("count") catch { b => fail wrap_json_bad(b) }
-                let .Some(mc) = mc_opt else { fail Error.new(.MissingField, "meshopt missing count", moc.offset()) }
-                let mm_opt = moc.opt_str("mode") catch { b => fail wrap_json_bad(b) }
-                let .Some(mm) = mm_opt else { fail Error.new(.MissingField, "meshopt missing mode", moc.offset()) }
-                let mf = moc.opt_str("filter") catch { b => fail wrap_json_bad(b) }
-                meshopt = .Some(MeshoptCompression { buffer: mb, byte_offset: mbo, byte_length: mbl, byte_stride: mbs, count: mc, mode: mm, filter: mf })
-            }
+        let fnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = fnext else { break }
+        let off = ep.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "buffer") {
+            mark_known_key(mut seen_bits, 0, off)?
+            mb_opt = .Some(pull_u64(mut ep)?)
+        } else if key_is(k, "byteOffset") {
+            mark_known_key(mut seen_bits, 1, off)?
+            mbo = pull_u64(mut ep)?
+        } else if key_is(k, "byteLength") {
+            mark_known_key(mut seen_bits, 2, off)?
+            mbl_opt = .Some(pull_u64(mut ep)?)
+        } else if key_is(k, "byteStride") {
+            mark_known_key(mut seen_bits, 3, off)?
+            mbs_opt = .Some(pull_u64(mut ep)?)
+        } else if key_is(k, "count") {
+            mark_known_key(mut seen_bits, 4, off)?
+            mc_opt = .Some(pull_u64(mut ep)?)
+        } else if key_is(k, "mode") {
+            mark_known_key(mut seen_bits, 5, off)?
+            mm_opt = .Some(pull_str(mut ep)?)
+        } else if key_is(k, "filter") {
+            mark_known_key(mut seen_bits, 6, off)?
+            mf = .Some(pull_str(mut ep)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut ep)?
         }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        count += 1
+    }
+    unk.finish(raw, obj_start, limits)?
+    let .Some(mb) = mb_opt else { fail Error.new(.MissingField, "meshopt missing buffer", obj_start) }
+    let .Some(mbl) = mbl_opt else { fail Error.new(.MissingField, "meshopt missing byteLength", obj_start) }
+    let .Some(mbs) = mbs_opt else { fail Error.new(.MissingField, "meshopt missing byteStride", obj_start) }
+    let .Some(mc) = mc_opt else { fail Error.new(.MissingField, "meshopt missing count", obj_start) }
+    let .Some(mm) = mm_opt else { fail Error.new(.MissingField, "meshopt missing mode", obj_start) }
+    MeshoptCompression { buffer: mb, byte_offset: mbo, byte_length: mbl, byte_stride: mbs, count: mc, mode: mm, filter: mf }
+}
+
+fn pull_buffer_views(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<BufferView> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
+    let out: Vec<BufferView> = Vec.with_capacity<BufferView>(estimate_obj_array_cap(src, arr_off, limits, 65536))
+    loop {
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many bufferViews", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let buf_opt: Option<u64> = .None
+        let byte_offset: u64 = 0
+        let bl_opt: Option<u64> = .None
+        let byte_stride: Option<u64> = .None
+        let target: Option<u64> = .None
+        let meshopt: Option<MeshoptCompression> = .None
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "byteLength") {
+                mark_known_key(mut seen_bits, 3, off)?
+                bl_opt = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "byteOffset") {
+                mark_known_key(mut seen_bits, 2, off)?
+                byte_offset = pull_u64(mut p)?
+            } else if key_is(k, "buffer") {
+                mark_known_key(mut seen_bits, 1, off)?
+                buf_opt = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "target") {
+                mark_known_key(mut seen_bits, 5, off)?
+                target = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "byteStride") {
+                mark_known_key(mut seen_bits, 4, off)?
+                byte_stride = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 6, off)?
+                let raw = pull_raw(mut p)?
+                let ep = std.json.Pull.new(raw)
+                let estart = ep.offset()
+                pull_enter_obj(mut ep)?
+                let has_ext = false
+                let has_khr = false
+                let eseen: u64 = 0
+                let eunk = UnkTracker.new()
+                let ecount: u64 = 0
+                loop {
+                    let enext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                    let .Some(ek) = enext else { break }
+                    let eoff = ep.offset()
+                    check_limit(ecount, limits, "object has too many keys", eoff)?
+                    if key_is(ek, "EXT_meshopt_compression") {
+                        mark_known_key(mut eseen, 0, eoff)?
+                        has_ext = true
+                        meshopt = .Some(pull_meshopt_obj(mut ep, raw, limits)?)
+                    } else if key_is(ek, "KHR_meshopt_compression") {
+                        mark_known_key(mut eseen, 1, eoff)?
+                        has_khr = true
+                        meshopt = .Some(pull_meshopt_obj(mut ep, raw, limits)?)
+                    } else {
+                        eunk.record(ek, eoff)?
+                        pull_skip(mut ep)?
+                    }
+                    ecount += 1
+                }
+                eunk.finish(raw, estart, limits)?
+                if has_ext && has_khr {
+                    fail Error.new(.InvalidValue, "bufferView cannot specify both EXT_meshopt_compression and KHR_meshopt_compression", obj_start)
+                }
+                extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 7, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
+        let .Some(buffer) = buf_opt else { fail Error.new(.MissingField, "bufferView missing buffer", obj_start) }
+        let .Some(byte_length) = bl_opt else { fail Error.new(.MissingField, "bufferView missing byteLength", obj_start) }
         out.push(BufferView { name, buffer, byte_offset, byte_length, byte_stride, target, meshopt, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "bufferViews must not be empty", arr.offset())?
+    require_non_empty(out.len(), "bufferViews must not be empty", arr_off)?
     out
 }
 
-fn parse_sparse(c: std.json.Cursor, limits: Limits) -> Sparse fails { Error } {
-    require_object(c, "accessor.sparse must be an object")?
-    check_unique_keys(c, limits)?
-    let count_opt = c.opt_u64("count") catch { b => fail wrap_json_bad(b) }
-    let .Some(count) = count_opt else { fail Error.new(.MissingField, "sparse missing count", c.offset()) }
-    let idx_opt = c.opt_field("indices") catch { b => fail wrap_json_bad(b) }
-    let .Some(ic) = idx_opt else { fail Error.new(.MissingField, "sparse missing indices", c.offset()) }
-    require_object(ic, "sparse.indices must be an object")?
-    check_unique_keys(ic, limits)?
-    let idx_bv_opt = ic.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
-    let .Some(idx_bv) = idx_bv_opt else { fail Error.new(.MissingField, "sparse.indices missing bufferView", ic.offset()) }
-    let idx_off = ic.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
-    let idx_ct_opt = ic.opt_u64("componentType") catch { b => fail wrap_json_bad(b) }
-    let .Some(idx_ct_code) = idx_ct_opt else { fail Error.new(.MissingField, "sparse.indices missing componentType", ic.offset()) }
-    let .Some(idx_ct) = ComponentType.from_u64(idx_ct_code) else { fail Error.new(.InvalidValue, "unsupported sparse.indices.componentType", ic.offset()) }
-
-    let val_opt = c.opt_field("values") catch { b => fail wrap_json_bad(b) }
-    let .Some(vc) = val_opt else { fail Error.new(.MissingField, "sparse missing values", c.offset()) }
-    require_object(vc, "sparse.values must be an object")?
-    check_unique_keys(vc, limits)?
-    let val_bv_opt = vc.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
-    let .Some(val_bv) = val_bv_opt else { fail Error.new(.MissingField, "sparse.values missing bufferView", vc.offset()) }
-    let val_off = vc.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
-
-    Sparse {
-        count,
-        indices: SparseIndices { buffer_view: idx_bv, byte_offset: idx_off, component_type: idx_ct },
-        values: SparseValues { buffer_view: val_bv, byte_offset: val_off },
+fn pull_sparse(mut p: std.json.Pull, src: [u8], limits: Limits) -> Sparse fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
+    let count_opt: Option<u64> = .None
+    let idx_opt: Option<SparseIndices> = .None
+    let val_opt: Option<SparseValues> = .None
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let kcount: u64 = 0
+    loop {
+        let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = fnext else { break }
+        let off = p.offset()
+        check_limit(kcount, limits, "object has too many keys", off)?
+        if key_is(k, "count") {
+            mark_known_key(mut seen_bits, 0, off)?
+            count_opt = .Some(pull_u64(mut p)?)
+        } else if key_is(k, "indices") {
+            mark_known_key(mut seen_bits, 1, off)?
+            let is = p.offset()
+            pull_enter_obj(mut p)?
+            let bv_opt: Option<u64> = .None
+            let ioff: u64 = 0
+            let ct_opt: Option<u64> = .None
+            let iseen: u64 = 0
+            let iunk = UnkTracker.new()
+            let icount: u64 = 0
+            loop {
+                let inext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(ik) = inext else { break }
+                let io = p.offset()
+                check_limit(icount, limits, "object has too many keys", io)?
+                if key_is(ik, "bufferView") {
+                    mark_known_key(mut iseen, 0, io)?
+                    bv_opt = .Some(pull_u64(mut p)?)
+                } else if key_is(ik, "byteOffset") {
+                    mark_known_key(mut iseen, 1, io)?
+                    ioff = pull_u64(mut p)?
+                } else if key_is(ik, "componentType") {
+                    mark_known_key(mut iseen, 2, io)?
+                    ct_opt = .Some(pull_u64(mut p)?)
+                } else {
+                    iunk.record(ik, io)?
+                    pull_skip(mut p)?
+                }
+                icount += 1
+            }
+            iunk.finish(src, is, limits)?
+            let .Some(idx_bv) = bv_opt else { fail Error.new(.MissingField, "sparse.indices missing bufferView", is) }
+            let .Some(idx_ct_code) = ct_opt else { fail Error.new(.MissingField, "sparse.indices missing componentType", is) }
+            let .Some(idx_ct) = ComponentType.from_u64(idx_ct_code) else { fail Error.new(.InvalidValue, "unsupported sparse.indices.componentType", is) }
+            idx_opt = .Some(SparseIndices { buffer_view: idx_bv, byte_offset: ioff, component_type: idx_ct })
+        } else if key_is(k, "values") {
+            mark_known_key(mut seen_bits, 2, off)?
+            let vs = p.offset()
+            pull_enter_obj(mut p)?
+            let bv_opt: Option<u64> = .None
+            let voff: u64 = 0
+            let vseen: u64 = 0
+            let vunk = UnkTracker.new()
+            let vcount: u64 = 0
+            loop {
+                let vnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                let .Some(vk) = vnext else { break }
+                let vo = p.offset()
+                check_limit(vcount, limits, "object has too many keys", vo)?
+                if key_is(vk, "bufferView") {
+                    mark_known_key(mut vseen, 0, vo)?
+                    bv_opt = .Some(pull_u64(mut p)?)
+                } else if key_is(vk, "byteOffset") {
+                    mark_known_key(mut vseen, 1, vo)?
+                    voff = pull_u64(mut p)?
+                } else {
+                    vunk.record(vk, vo)?
+                    pull_skip(mut p)?
+                }
+                vcount += 1
+            }
+            vunk.finish(src, vs, limits)?
+            let .Some(val_bv) = bv_opt else { fail Error.new(.MissingField, "sparse.values missing bufferView", vs) }
+            val_opt = .Some(SparseValues { buffer_view: val_bv, byte_offset: voff })
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        kcount += 1
     }
+    unk.finish(src, obj_start, limits)?
+    let .Some(count) = count_opt else { fail Error.new(.MissingField, "sparse missing count", obj_start) }
+    let .Some(indices) = idx_opt else { fail Error.new(.MissingField, "sparse missing indices", obj_start) }
+    let .Some(values) = val_opt else { fail Error.new(.MissingField, "sparse missing values", obj_start) }
+    Sparse { count, indices, values }
 }
 
-fn parse_accessors(root: std.json.Cursor, limits: Limits) -> Vec<Accessor> fails { Error } {
-    let out: Vec<Accessor> = []
-    let opt = root.opt_field("accessors") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "accessors must be an array")?
-    let cur = arr
+fn pull_accessors(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Accessor> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
+    let out: Vec<Accessor> = Vec.with_capacity<Accessor>(estimate_obj_array_cap(src, arr_off, limits, 65536))
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many accessors", item.offset())?
-        require_object(item, "accessor entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let buffer_view = item.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
-        let has_byte_offset = (item.opt_field("byteOffset") catch { b => fail wrap_json_bad(b) }) is .Some(_)
-        if buffer_view is .None && has_byte_offset {
-            fail Error.new(.InvalidValue, "accessor.byteOffset requires bufferView", item.offset())
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many accessors", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let buffer_view: Option<u64> = .None
+        let has_byte_offset = false
+        let byte_offset: u64 = 0
+        let ct_opt: Option<u64> = .None
+        let normalized = false
+        let count_opt: Option<u64> = .None
+        let type_opt: Option<str> = .None
+        let min: Vec<f64> = []
+        let max: Vec<f64> = []
+        let sparse: Option<Sparse> = .None
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let kcount: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(kcount, limits, "object has too many keys", off)?
+            if key_is(k, "bufferView") {
+                mark_known_key(mut seen_bits, 1, off)?
+                buffer_view = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "componentType") {
+                mark_known_key(mut seen_bits, 3, off)?
+                ct_opt = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "count") {
+                mark_known_key(mut seen_bits, 5, off)?
+                count_opt = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "type") {
+                mark_known_key(mut seen_bits, 6, off)?
+                type_opt = .Some(pull_str(mut p)?)
+            } else if key_is(k, "min") {
+                mark_known_key(mut seen_bits, 7, off)?
+                min = pull_f64_vec(mut p, 16)?
+            } else if key_is(k, "max") {
+                mark_known_key(mut seen_bits, 8, off)?
+                max = pull_f64_vec(mut p, 16)?
+            } else if key_is(k, "byteOffset") {
+                mark_known_key(mut seen_bits, 2, off)?
+                has_byte_offset = true
+                byte_offset = pull_u64(mut p)?
+            } else if key_is(k, "normalized") {
+                mark_known_key(mut seen_bits, 4, off)?
+                normalized = pull_bool(mut p)?
+            } else if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "sparse") {
+                mark_known_key(mut seen_bits, 9, off)?
+                sparse = .Some(pull_sparse(mut p, src, limits)?)
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 10, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 11, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            kcount += 1
         }
-        let byte_offset = item.u64_or("byteOffset", 0) catch { b => fail wrap_json_bad(b) }
-        let ct_opt = item.opt_u64("componentType") catch { b => fail wrap_json_bad(b) }
-        let .Some(ct_code) = ct_opt else { fail Error.new(.MissingField, "accessor missing componentType", item.offset()) }
-        let .Some(component_type) = ComponentType.from_u64(ct_code) else { fail Error.new(.InvalidValue, "unsupported accessor.componentType", item.offset()) }
-        let normalized = item.bool_or("normalized", false) catch { b => fail wrap_json_bad(b) }
-        let count_opt = item.opt_u64("count") catch { b => fail wrap_json_bad(b) }
-        let .Some(count) = count_opt else { fail Error.new(.MissingField, "accessor missing count", item.offset()) }
-        let type_opt = item.opt_str("type") catch { b => fail wrap_json_bad(b) }
-        let .Some(type_str) = type_opt else { fail Error.new(.MissingField, "accessor missing type", item.offset()) }
-        let .Some(accessor_type) = AccessorType.from_str(type_str) else { fail Error.new(.InvalidValue, "unsupported accessor.type", item.offset()) }
-        let min_opt = item.opt_field("min") catch { b => fail wrap_json_bad(b) }
-        let min = if min_opt is .Some(mc) { parse_f64_vec(mc, 16)? } else { [] }
-        let max_opt = item.opt_field("max") catch { b => fail wrap_json_bad(b) }
-        let max = if max_opt is .Some(mc) { parse_f64_vec(mc, 16)? } else { [] }
-        let sparse_opt = item.opt_field("sparse") catch { b => fail wrap_json_bad(b) }
-        let sparse: Option<Sparse> = if sparse_opt is .Some(sc) { .Some(parse_sparse(sc, limits)?) } else { .None }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        unk.finish(src, obj_start, limits)?
+        if buffer_view is .None && has_byte_offset {
+            fail Error.new(.InvalidValue, "accessor.byteOffset requires bufferView", obj_start)
+        }
+        let .Some(ct_code) = ct_opt else { fail Error.new(.MissingField, "accessor missing componentType", obj_start) }
+        let .Some(component_type) = ComponentType.from_u64(ct_code) else { fail Error.new(.InvalidValue, "unsupported accessor.componentType", obj_start) }
+        let .Some(count) = count_opt else { fail Error.new(.MissingField, "accessor missing count", obj_start) }
+        let .Some(type_str) = type_opt else { fail Error.new(.MissingField, "accessor missing type", obj_start) }
+        let .Some(accessor_type) = AccessorType.from_str(type_str) else { fail Error.new(.InvalidValue, "unsupported accessor.type", obj_start) }
         out.push(Accessor { name, buffer_view, byte_offset, component_type, normalized, count, accessor_type, min, max, sparse, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "accessors must not be empty", arr.offset())?
+    require_non_empty(out.len(), "accessors must not be empty", arr_off)?
     out
 }
 
-fn parse_samplers(root: std.json.Cursor, limits: Limits) -> Vec<Sampler> fails { Error } {
+fn pull_samplers(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Sampler> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Sampler> = []
-    let opt = root.opt_field("samplers") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "samplers must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many samplers", item.offset())?
-        require_object(item, "sampler entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let mag_filter = item.opt_u64("magFilter") catch { b => fail wrap_json_bad(b) }
-        let min_filter = item.opt_u64("minFilter") catch { b => fail wrap_json_bad(b) }
-        let wrap_s = item.u64_or("wrapS", 10497) catch { b => fail wrap_json_bad(b) }
-        let wrap_t = item.u64_or("wrapT", 10497) catch { b => fail wrap_json_bad(b) }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many samplers", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let mag_filter: Option<u64> = .None
+        let min_filter: Option<u64> = .None
+        let wrap_s: u64 = 10497
+        let wrap_t: u64 = 10497
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "magFilter") {
+                mark_known_key(mut seen_bits, 1, off)?
+                mag_filter = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "minFilter") {
+                mark_known_key(mut seen_bits, 2, off)?
+                min_filter = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "wrapS") {
+                mark_known_key(mut seen_bits, 3, off)?
+                wrap_s = pull_u64(mut p)?
+            } else if key_is(k, "wrapT") {
+                mark_known_key(mut seen_bits, 4, off)?
+                wrap_t = pull_u64(mut p)?
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 5, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 6, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
         out.push(Sampler { name, mag_filter, min_filter, wrap_s, wrap_t, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "samplers must not be empty", arr.offset())?
+    require_non_empty(out.len(), "samplers must not be empty", arr_off)?
     out
 }
 
-fn parse_images(root: std.json.Cursor, limits: Limits) -> Vec<Image> fails { Error } {
+fn pull_images(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Image> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Image> = []
-    let opt = root.opt_field("images") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "images must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many images", item.offset())?
-        require_object(item, "image entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let uri = item.opt_str("uri") catch { b => fail wrap_json_bad(b) }
-        let mime_type = item.opt_str("mimeType") catch { b => fail wrap_json_bad(b) }
-        let buffer_view = item.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many images", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let uri: Option<str> = .None
+        let mime_type: Option<str> = .None
+        let buffer_view: Option<u64> = .None
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "uri") {
+                mark_known_key(mut seen_bits, 1, off)?
+                uri = .Some(pull_str(mut p)?)
+            } else if key_is(k, "mimeType") {
+                mark_known_key(mut seen_bits, 2, off)?
+                mime_type = .Some(pull_str(mut p)?)
+            } else if key_is(k, "bufferView") {
+                mark_known_key(mut seen_bits, 3, off)?
+                buffer_view = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 5, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
         out.push(Image { name, uri, mime_type, buffer_view, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "images must not be empty", arr.offset())?
+    require_non_empty(out.len(), "images must not be empty", arr_off)?
     out
 }
 
-fn parse_textures(root: std.json.Cursor, limits: Limits) -> Vec<Texture> fails { Error } {
-    let out: Vec<Texture> = []
-    let opt = root.opt_field("textures") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "textures must be an array")?
-    let cur = arr
+fn pull_textures(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Texture> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
+    let out: Vec<Texture> = Vec.with_capacity<Texture>(estimate_obj_array_cap(src, arr_off, limits, 65536))
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many textures", item.offset())?
-        require_object(item, "texture entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let sampler = item.opt_u64("sampler") catch { b => fail wrap_json_bad(b) }
-        let source = item.opt_u64("source") catch { b => fail wrap_json_bad(b) }
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many textures", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let sampler: Option<u64> = .None
+        let source: Option<u64> = .None
         let basisu_source: Option<u64> = .None
-        if opt_extensions_obj(item, limits)? is .Some(ec) {
-            let b_opt = ec.opt_field("KHR_texture_basisu") catch { b => fail wrap_json_bad(b) }
-            if b_opt is .Some(bc) {
-                require_object(bc, "KHR_texture_basisu must be an object")?
-                check_unique_keys(bc, limits)?
-                let bs_opt = bc.opt_u64("source") catch { b => fail wrap_json_bad(b) }
-                let .Some(bs) = bs_opt else {
-                    fail Error.new(.MissingField, "KHR_texture_basisu missing required source", bc.offset())
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "sampler") {
+                mark_known_key(mut seen_bits, 1, off)?
+                sampler = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "source") {
+                mark_known_key(mut seen_bits, 2, off)?
+                source = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 3, off)?
+                let raw = pull_raw(mut p)?
+                let ep = std.json.Pull.new(raw)
+                let estart = ep.offset()
+                pull_enter_obj(mut ep)?
+                let eseen: u64 = 0
+                let eunk = UnkTracker.new()
+                let ecount: u64 = 0
+                loop {
+                    let enext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                    let .Some(ek) = enext else { break }
+                    let eoff = ep.offset()
+                    check_limit(ecount, limits, "object has too many keys", eoff)?
+                    if key_is(ek, "KHR_texture_basisu") {
+                        mark_known_key(mut eseen, 0, eoff)?
+                        let bs_start = ep.offset()
+                        pull_enter_obj(mut ep)?
+                        let bs_opt: Option<u64> = .None
+                        let bseen: u64 = 0
+                        let bunk = UnkTracker.new()
+                        let bcount: u64 = 0
+                        loop {
+                            let bnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                            let .Some(bk) = bnext else { break }
+                            let boff = ep.offset()
+                            check_limit(bcount, limits, "object has too many keys", boff)?
+                            if key_is(bk, "source") {
+                                mark_known_key(mut bseen, 0, boff)?
+                                bs_opt = .Some(pull_u64(mut ep)?)
+                            } else {
+                                bunk.record(bk, boff)?
+                                pull_skip(mut ep)?
+                            }
+                            bcount += 1
+                        }
+                        bunk.finish(raw, bs_start, limits)?
+                        let .Some(bs) = bs_opt else {
+                            fail Error.new(.MissingField, "KHR_texture_basisu missing required source", bs_start)
+                        }
+                        basisu_source = .Some(bs)
+                    } else if key_is(ek, "EXT_texture_webp") {
+                        mark_known_key(mut eseen, 1, eoff)?
+                        let ws_start = ep.offset()
+                        pull_enter_obj(mut ep)?
+                        let wseen: u64 = 0
+                        let wunk = UnkTracker.new()
+                        let wcount: u64 = 0
+                        loop {
+                            let wnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                            let .Some(wk) = wnext else { break }
+                            let woff = ep.offset()
+                            check_limit(wcount, limits, "object has too many keys", woff)?
+                            if key_is(wk, "source") {
+                                mark_known_key(mut wseen, 0, woff)?
+                                let _ = pull_u64(mut ep)?
+                            } else {
+                                wunk.record(wk, woff)?
+                                pull_skip(mut ep)?
+                            }
+                            wcount += 1
+                        }
+                        wunk.finish(raw, ws_start, limits)?
+                    } else {
+                        eunk.record(ek, eoff)?
+                        pull_skip(mut ep)?
+                    }
+                    ecount += 1
                 }
-                basisu_source = .Some(bs)
+                eunk.finish(raw, estart, limits)?
+                extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
             }
-            let w_opt = ec.opt_field("EXT_texture_webp") catch { b => fail wrap_json_bad(b) }
-            if w_opt is .Some(wc) {
-                require_object(wc, "EXT_texture_webp must be an object")?
-                check_unique_keys(wc, limits)?
-                let _ = wc.opt_u64("source") catch { b => fail wrap_json_bad(b) }
-            }
+            count += 1
         }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        unk.finish(src, obj_start, limits)?
         out.push(Texture { name, sampler, source, basisu_source, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "textures must not be empty", arr.offset())?
+    require_non_empty(out.len(), "textures must not be empty", arr_off)?
     out
 }
 
-fn parse_materials(root: std.json.Cursor, limits: Limits) -> Vec<Material> fails { Error } {
-    let out: Vec<Material> = []
-    let opt = root.opt_field("materials") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "materials must be an array")?
-    let cur = arr
+fn pull_pbr_metallic_roughness(mut p: std.json.Pull, src: [u8], limits: Limits) -> PbrMetallicRoughness fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
+    let pbr = PbrMetallicRoughness.default()
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many materials", item.offset())?
-        require_object(item, "material entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
+        let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = fnext else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "baseColorTexture") {
+            mark_known_key(mut seen_bits, 1, off)?
+            pbr.base_color_texture = .Some(pull_texture_info(mut p, src, limits)?)
+        } else if key_is(k, "baseColorFactor") {
+            mark_known_key(mut seen_bits, 0, off)?
+            pbr.base_color_factor = pull_f64_4(mut p, "baseColorFactor must have 4 elements")?
+        } else if key_is(k, "metallicFactor") {
+            mark_known_key(mut seen_bits, 2, off)?
+            pbr.metallic_factor = pull_f64(mut p)?
+        } else if key_is(k, "roughnessFactor") {
+            mark_known_key(mut seen_bits, 3, off)?
+            pbr.roughness_factor = pull_f64(mut p)?
+        } else if key_is(k, "metallicRoughnessTexture") {
+            mark_known_key(mut seen_bits, 4, off)?
+            pbr.metallic_roughness_texture = .Some(pull_texture_info(mut p, src, limits)?)
+        } else if key_is(k, "extensions") {
+            mark_known_key(mut seen_bits, 5, off)?
+            pbr.extensions_json = .Some(pull_raw_str(mut p, off)?)
+        } else if key_is(k, "extras") {
+            mark_known_key(mut seen_bits, 6, off)?
+            pbr.extras_json = .Some(pull_raw_str(mut p, off)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
+    }
+    unk.finish(src, obj_start, limits)?
+    pbr
+}
+
+fn pull_materials(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Material> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
+    let out: Vec<Material> = Vec.with_capacity<Material>(estimate_obj_array_cap(src, arr_off, limits, 16384))
+    loop {
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many materials", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
         let pbr = PbrMetallicRoughness.default()
-        let pbr_opt = item.opt_field("pbrMetallicRoughness") catch { b => fail wrap_json_bad(b) }
-        if pbr_opt is .Some(pc) {
-            require_object(pc, "pbrMetallicRoughness must be an object")?
-            check_unique_keys(pc, limits)?
-            let bc_opt = pc.opt_field("baseColorFactor") catch { b => fail wrap_json_bad(b) }
-            if bc_opt is .Some(bcc) {
-                let vals = parse_f64_vec(bcc, 4)?
-                if vals.len() != 4 { fail Error.new(.InvalidValue, "baseColorFactor must have 4 elements", bcc.offset()) }
-                pbr.base_color_factor = [vals[0], vals[1], vals[2], vals[3]]
-            }
-            let bct_opt = pc.opt_field("baseColorTexture") catch { b => fail wrap_json_bad(b) }
-            if bct_opt is .Some(tc) { pbr.base_color_texture = .Some(parse_texture_info(tc, limits)?) }
-            pbr.metallic_factor = pc.f64_or("metallicFactor", 1.0) catch { b => fail wrap_json_bad(b) }
-            pbr.roughness_factor = pc.f64_or("roughnessFactor", 1.0) catch { b => fail wrap_json_bad(b) }
-            let mrt_opt = pc.opt_field("metallicRoughnessTexture") catch { b => fail wrap_json_bad(b) }
-            if mrt_opt is .Some(tc) { pbr.metallic_roughness_texture = .Some(parse_texture_info(tc, limits)?) }
-            pbr.extensions_json = opt_raw_json(pc, "extensions")?
-            pbr.extras_json = opt_raw_json(pc, "extras")?
-        }
-
         let normal_texture: Option<NormalTextureInfo> = .None
-        let nt_opt = item.opt_field("normalTexture") catch { b => fail wrap_json_bad(b) }
-        if nt_opt is .Some(nc) {
-            let ti = parse_texture_info(nc, limits)?
-            let scale = nc.f64_or("scale", 1.0) catch { b => fail wrap_json_bad(b) }
-            require_finite(scale, "normalTexture.scale must be finite", nc.offset())?
-            normal_texture = .Some(NormalTextureInfo { index: ti.index, tex_coord: ti.tex_coord, scale, transform: ti.transform, extensions_json: ti.extensions_json, extras_json: ti.extras_json })
-        }
-
         let occlusion_texture: Option<OcclusionTextureInfo> = .None
-        let ot_opt = item.opt_field("occlusionTexture") catch { b => fail wrap_json_bad(b) }
-        if ot_opt is .Some(oc) {
-            let ti = parse_texture_info(oc, limits)?
-            let strength = oc.f64_or("strength", 1.0) catch { b => fail wrap_json_bad(b) }
-            require_finite(strength, "occlusionTexture.strength must be finite", oc.offset())?
-            occlusion_texture = .Some(OcclusionTextureInfo { index: ti.index, tex_coord: ti.tex_coord, strength, transform: ti.transform, extensions_json: ti.extensions_json, extras_json: ti.extras_json })
-        }
-
         let emissive_texture: Option<TextureInfo> = .None
-        let et_opt = item.opt_field("emissiveTexture") catch { b => fail wrap_json_bad(b) }
-        if et_opt is .Some(ec) { emissive_texture = .Some(parse_texture_info(ec, limits)?) }
-
         let emissive_factor: [f64; 3] = [0.0, 0.0, 0.0]
-        let ef_opt = item.opt_field("emissiveFactor") catch { b => fail wrap_json_bad(b) }
-        if ef_opt is .Some(efc) {
-            let ev = parse_f64_vec(efc, 3)?
-            if ev.len() != 3 { fail Error.new(.InvalidValue, "emissiveFactor must have 3 elements", efc.offset()) }
-            emissive_factor = [ev[0], ev[1], ev[2]]
+        let alpha_mode: AlphaMode = .Opaque
+        let alpha_cutoff: f64 = 0.5
+        let double_sided = false
+        let ext = MaterialExtensions.empty()
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "pbrMetallicRoughness") {
+                mark_known_key(mut seen_bits, 1, off)?
+                pbr = pull_pbr_metallic_roughness(mut p, src, limits)?
+            } else if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "doubleSided") {
+                mark_known_key(mut seen_bits, 8, off)?
+                double_sided = pull_bool(mut p)?
+            } else if key_is(k, "normalTexture") {
+                mark_known_key(mut seen_bits, 2, off)?
+                normal_texture = .Some(pull_normal_texture_info(mut p, src, limits, "normalTexture.scale must be finite")?)
+            } else if key_is(k, "occlusionTexture") {
+                mark_known_key(mut seen_bits, 3, off)?
+                occlusion_texture = .Some(pull_occlusion_texture_info(mut p, src, limits)?)
+            } else if key_is(k, "emissiveTexture") {
+                mark_known_key(mut seen_bits, 4, off)?
+                emissive_texture = .Some(pull_texture_info(mut p, src, limits)?)
+            } else if key_is(k, "emissiveFactor") {
+                mark_known_key(mut seen_bits, 5, off)?
+                emissive_factor = pull_f64_3(mut p, "emissiveFactor must have 3 elements")?
+            } else if key_is(k, "alphaMode") {
+                mark_known_key(mut seen_bits, 6, off)?
+                let alpha_str = pull_str(mut p)?
+                alpha_mode = match alpha_str {
+                    "OPAQUE" => .Opaque,
+                    "MASK" => .Mask,
+                    "BLEND" => .Blend,
+                    _ => fail Error.new(.InvalidValue, "unsupported material.alphaMode", off),
+                }
+            } else if key_is(k, "alphaCutoff") {
+                mark_known_key(mut seen_bits, 7, off)?
+                alpha_cutoff = pull_f64(mut p)?
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 9, off)?
+                let raw = pull_raw(mut p)?
+                ext = parse_material_extensions_raw(raw, limits)?
+                extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 10, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
         }
-
-        let alpha_str = item.str_or("alphaMode", "OPAQUE") catch { b => fail wrap_json_bad(b) }
-        let alpha_mode: AlphaMode = match alpha_str {
-            "OPAQUE" => .Opaque,
-            "MASK" => .Mask,
-            "BLEND" => .Blend,
-            _ => fail Error.new(.InvalidValue, "unsupported material.alphaMode", item.offset()),
-        }
-        let alpha_cutoff = item.f64_or("alphaCutoff", 0.5) catch { b => fail wrap_json_bad(b) }
-        let double_sided = item.bool_or("doubleSided", false) catch { b => fail wrap_json_bad(b) }
-        let ext = parse_material_extensions(item, limits)?
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        unk.finish(src, obj_start, limits)?
         out.push(Material {
             name, pbr, normal_texture, occlusion_texture, emissive_texture, emissive_factor,
             alpha_mode, alpha_cutoff, double_sided, ext, extensions_json, extras_json,
         })
     }
-    require_non_empty(out.len(), "materials must not be empty", arr.offset())?
+    require_non_empty(out.len(), "materials must not be empty", arr_off)?
     out
 }
 
-fn parse_cameras(root: std.json.Cursor, limits: Limits) -> Vec<Camera> fails { Error } {
+fn pull_cameras(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Camera> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Camera> = []
-    let opt = root.opt_field("cameras") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "cameras must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many cameras", item.offset())?
-        require_object(item, "camera entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let type_opt = item.opt_str("type") catch { b => fail wrap_json_bad(b) }
-        let .Some(type_str) = type_opt else { fail Error.new(.MissingField, "camera missing type", item.offset()) }
-        let kind: CameraKind = match type_str {
-            "perspective" => {
-                if (item.opt_field("orthographic") catch { b => fail wrap_json_bad(b) }) is .Some(_) {
-                    fail Error.new(.InvalidValue, "perspective camera must not specify orthographic", item.offset())
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many cameras", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let type_opt: Option<str> = .None
+        let persp_opt: Option<(Option<f64>, f64, Option<f64>, f64)> = .None
+        let ortho_opt: Option<(f64, f64, f64, f64)> = .None
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "type") {
+                mark_known_key(mut seen_bits, 1, off)?
+                type_opt = .Some(pull_str(mut p)?)
+            } else if key_is(k, "perspective") {
+                mark_known_key(mut seen_bits, 2, off)?
+                let ps = p.offset()
+                pull_enter_obj(mut p)?
+                let aspect_ratio: Option<f64> = .None
+                let yfov_opt: Option<f64> = .None
+                let zfar: Option<f64> = .None
+                let znear_opt: Option<f64> = .None
+                let pseen: u64 = 0
+                let punk = UnkTracker.new()
+                let pcount: u64 = 0
+                loop {
+                    let pn = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                    let .Some(pk) = pn else { break }
+                    let po = p.offset()
+                    check_limit(pcount, limits, "object has too many keys", po)?
+                    if key_is(pk, "aspectRatio") {
+                        mark_known_key(mut pseen, 0, po)?
+                        aspect_ratio = .Some(pull_f64(mut p)?)
+                    } else if key_is(pk, "yfov") {
+                        mark_known_key(mut pseen, 1, po)?
+                        yfov_opt = .Some(pull_f64(mut p)?)
+                    } else if key_is(pk, "zfar") {
+                        mark_known_key(mut pseen, 2, po)?
+                        zfar = .Some(pull_f64(mut p)?)
+                    } else if key_is(pk, "znear") {
+                        mark_known_key(mut pseen, 3, po)?
+                        znear_opt = .Some(pull_f64(mut p)?)
+                    } else {
+                        punk.record(pk, po)?
+                        pull_skip(mut p)?
+                    }
+                    pcount += 1
                 }
-                let p_opt = item.opt_field("perspective") catch { b => fail wrap_json_bad(b) }
-                let .Some(pc) = p_opt else { fail Error.new(.MissingField, "perspective camera missing perspective object", item.offset()) }
-                require_object(pc, "camera.perspective must be an object")?
-                check_unique_keys(pc, limits)?
-                let aspect_ratio = pc.opt_f64("aspectRatio") catch { b => fail wrap_json_bad(b) }
-                let yfov_opt = pc.opt_f64("yfov") catch { b => fail wrap_json_bad(b) }
-                let .Some(yfov) = yfov_opt else { fail Error.new(.MissingField, "perspective camera missing yfov", pc.offset()) }
-                let zfar = pc.opt_f64("zfar") catch { b => fail wrap_json_bad(b) }
-                let znear_opt = pc.opt_f64("znear") catch { b => fail wrap_json_bad(b) }
-                let .Some(znear) = znear_opt else { fail Error.new(.MissingField, "perspective camera missing znear", pc.offset()) }
-                require_finite(yfov, "camera.perspective.yfov must be finite", pc.offset())?
-                require_finite(znear, "camera.perspective.znear must be finite", pc.offset())?
-                if yfov <= 0.0 || znear <= 0.0 { fail Error.new(.InvalidValue, "perspective camera yfov and znear must be > 0", pc.offset()) }
+                punk.finish(src, ps, limits)?
+                let .Some(yfov) = yfov_opt else { fail Error.new(.MissingField, "perspective camera missing yfov", ps) }
+                let .Some(znear) = znear_opt else { fail Error.new(.MissingField, "perspective camera missing znear", ps) }
+                require_finite(yfov, "camera.perspective.yfov must be finite", ps)?
+                require_finite(znear, "camera.perspective.znear must be finite", ps)?
+                if yfov <= 0.0 || znear <= 0.0 { fail Error.new(.InvalidValue, "perspective camera yfov and znear must be > 0", ps) }
                 if aspect_ratio is .Some(ar) {
-                    require_finite(ar, "camera.perspective.aspectRatio must be finite", pc.offset())?
-                    if ar <= 0.0 { fail Error.new(.InvalidValue, "perspective camera aspectRatio must be > 0", pc.offset()) }
+                    require_finite(ar, "camera.perspective.aspectRatio must be finite", ps)?
+                    if ar <= 0.0 { fail Error.new(.InvalidValue, "perspective camera aspectRatio must be > 0", ps) }
                 }
                 if zfar is .Some(zf) {
-                    require_finite(zf, "camera.perspective.zfar must be finite", pc.offset())?
-                    if zf <= znear { fail Error.new(.InvalidValue, "perspective camera zfar must be > znear", pc.offset()) }
+                    require_finite(zf, "camera.perspective.zfar must be finite", ps)?
+                    if zf <= znear { fail Error.new(.InvalidValue, "perspective camera zfar must be > znear", ps) }
+                }
+                persp_opt = .Some((aspect_ratio, yfov, zfar, znear))
+            } else if key_is(k, "orthographic") {
+                mark_known_key(mut seen_bits, 3, off)?
+                let os = p.offset()
+                pull_enter_obj(mut p)?
+                let xmag_opt: Option<f64> = .None
+                let ymag_opt: Option<f64> = .None
+                let zfar_opt: Option<f64> = .None
+                let znear_opt: Option<f64> = .None
+                let oseen: u64 = 0
+                let ounk = UnkTracker.new()
+                let ocount: u64 = 0
+                loop {
+                    let on = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                    let .Some(ok) = on else { break }
+                    let oo = p.offset()
+                    check_limit(ocount, limits, "object has too many keys", oo)?
+                    if key_is(ok, "xmag") {
+                        mark_known_key(mut oseen, 0, oo)?
+                        xmag_opt = .Some(pull_f64(mut p)?)
+                    } else if key_is(ok, "ymag") {
+                        mark_known_key(mut oseen, 1, oo)?
+                        ymag_opt = .Some(pull_f64(mut p)?)
+                    } else if key_is(ok, "zfar") {
+                        mark_known_key(mut oseen, 2, oo)?
+                        zfar_opt = .Some(pull_f64(mut p)?)
+                    } else if key_is(ok, "znear") {
+                        mark_known_key(mut oseen, 3, oo)?
+                        znear_opt = .Some(pull_f64(mut p)?)
+                    } else {
+                        ounk.record(ok, oo)?
+                        pull_skip(mut p)?
+                    }
+                    ocount += 1
+                }
+                ounk.finish(src, os, limits)?
+                let .Some(xmag) = xmag_opt else { fail Error.new(.MissingField, "orthographic camera missing xmag", os) }
+                let .Some(ymag) = ymag_opt else { fail Error.new(.MissingField, "orthographic camera missing ymag", os) }
+                let .Some(zfar) = zfar_opt else { fail Error.new(.MissingField, "orthographic camera missing zfar", os) }
+                let .Some(znear) = znear_opt else { fail Error.new(.MissingField, "orthographic camera missing znear", os) }
+                require_finite(xmag, "camera.orthographic.xmag must be finite", os)?
+                require_finite(ymag, "camera.orthographic.ymag must be finite", os)?
+                require_finite(zfar, "camera.orthographic.zfar must be finite", os)?
+                require_finite(znear, "camera.orthographic.znear must be finite", os)?
+                if xmag == 0.0 || ymag == 0.0 || zfar <= znear {
+                    fail Error.new(.InvalidValue, "orthographic camera requires non-zero xmag/ymag and zfar > znear", os)
+                }
+                ortho_opt = .Some((xmag, ymag, zfar, znear))
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 5, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
+        let .Some(type_str) = type_opt else { fail Error.new(.MissingField, "camera missing type", obj_start) }
+        let kind: CameraKind = match type_str {
+            "perspective" => {
+                if ortho_opt is .Some(_) {
+                    fail Error.new(.InvalidValue, "perspective camera must not specify orthographic", obj_start)
+                }
+                let .Some((aspect_ratio, yfov, zfar, znear)) = persp_opt else {
+                    fail Error.new(.MissingField, "perspective camera missing perspective object", obj_start)
                 }
                 .Perspective { aspect_ratio, yfov, zfar, znear }
             },
             "orthographic" => {
-                if (item.opt_field("perspective") catch { b => fail wrap_json_bad(b) }) is .Some(_) {
-                    fail Error.new(.InvalidValue, "orthographic camera must not specify perspective", item.offset())
+                if persp_opt is .Some(_) {
+                    fail Error.new(.InvalidValue, "orthographic camera must not specify perspective", obj_start)
                 }
-                let o_opt = item.opt_field("orthographic") catch { b => fail wrap_json_bad(b) }
-                let .Some(oc) = o_opt else { fail Error.new(.MissingField, "orthographic camera missing orthographic object", item.offset()) }
-                require_object(oc, "camera.orthographic must be an object")?
-                check_unique_keys(oc, limits)?
-                let xmag_opt = oc.opt_f64("xmag") catch { b => fail wrap_json_bad(b) }
-                let .Some(xmag) = xmag_opt else { fail Error.new(.MissingField, "orthographic camera missing xmag", oc.offset()) }
-                let ymag_opt = oc.opt_f64("ymag") catch { b => fail wrap_json_bad(b) }
-                let .Some(ymag) = ymag_opt else { fail Error.new(.MissingField, "orthographic camera missing ymag", oc.offset()) }
-                let zfar_opt = oc.opt_f64("zfar") catch { b => fail wrap_json_bad(b) }
-                let .Some(zfar) = zfar_opt else { fail Error.new(.MissingField, "orthographic camera missing zfar", oc.offset()) }
-                let znear_opt = oc.opt_f64("znear") catch { b => fail wrap_json_bad(b) }
-                let .Some(znear) = znear_opt else { fail Error.new(.MissingField, "orthographic camera missing znear", oc.offset()) }
-                require_finite(xmag, "camera.orthographic.xmag must be finite", oc.offset())?
-                require_finite(ymag, "camera.orthographic.ymag must be finite", oc.offset())?
-                require_finite(zfar, "camera.orthographic.zfar must be finite", oc.offset())?
-                require_finite(znear, "camera.orthographic.znear must be finite", oc.offset())?
-                if xmag == 0.0 || ymag == 0.0 || zfar <= znear {
-                    fail Error.new(.InvalidValue, "orthographic camera requires non-zero xmag/ymag and zfar > znear", oc.offset())
+                let .Some((xmag, ymag, zfar, znear)) = ortho_opt else {
+                    fail Error.new(.MissingField, "orthographic camera missing orthographic object", obj_start)
                 }
                 .Orthographic { xmag, ymag, zfar, znear }
             },
-            _ => fail Error.new(.InvalidValue, "unsupported camera.type", item.offset()),
+            _ => fail Error.new(.InvalidValue, "unsupported camera.type", obj_start),
         }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
         out.push(Camera { name, kind, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "cameras must not be empty", arr.offset())?
+    require_non_empty(out.len(), "cameras must not be empty", arr_off)?
     out
 }
 
-fn parse_skins(root: std.json.Cursor, limits: Limits) -> Vec<Skin> fails { Error } {
+fn pull_skins(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Skin> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Skin> = []
-    let opt = root.opt_field("skins") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "skins must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many skins", item.offset())?
-        require_object(item, "skin entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let inverse_bind_matrices = item.opt_u64("inverseBindMatrices") catch { b => fail wrap_json_bad(b) }
-        let skeleton = item.opt_u64("skeleton") catch { b => fail wrap_json_bad(b) }
-        let joints_opt = item.opt_field("joints") catch { b => fail wrap_json_bad(b) }
-        let .Some(jc) = joints_opt else { fail Error.new(.MissingField, "skin missing joints array", item.offset()) }
-        let joints = parse_u64_vec(jc, limits)?
-        require_non_empty(joints.len(), "skin.joints must not be empty", jc.offset())?
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many skins", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let inverse_bind_matrices: Option<u64> = .None
+        let skeleton: Option<u64> = .None
+        let joints_opt: Option<Vec<u64>> = .None
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "inverseBindMatrices") {
+                mark_known_key(mut seen_bits, 1, off)?
+                inverse_bind_matrices = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "skeleton") {
+                mark_known_key(mut seen_bits, 2, off)?
+                skeleton = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "joints") {
+                mark_known_key(mut seen_bits, 3, off)?
+                let jv = pull_u64_vec(mut p, limits)?
+                require_non_empty(jv.len(), "skin.joints must not be empty", off)?
+                joints_opt = .Some(jv)
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 5, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
+        let .Some(joints) = joints_opt else { fail Error.new(.MissingField, "skin missing joints array", obj_start) }
         out.push(Skin { name, inverse_bind_matrices, skeleton, joints, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "skins must not be empty", arr.offset())?
+    require_non_empty(out.len(), "skins must not be empty", arr_off)?
     out
 }
 
-fn parse_animations(root: std.json.Cursor, limits: Limits) -> Vec<Animation> fails { Error } {
+fn pull_animations(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Animation> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Animation> = []
-    let opt = root.opt_field("animations") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "animations must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many animations", item.offset())?
-        require_object(item, "animation entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-
-        let samp_opt = item.opt_field("samplers") catch { b => fail wrap_json_bad(b) }
-        let .Some(sarr) = samp_opt else { fail Error.new(.MissingField, "animation missing samplers", item.offset()) }
-        require_array(sarr, "animation.samplers must be an array")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many animations", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let has_samplers = false
         let samplers: Vec<AnimationSampler> = []
-        let scur = sarr
-        loop {
-            let snext = scur.next_elem() catch { b => fail wrap_json_bad(b) }
-            let .Some(si) = snext else { break }
-            check_limit(samplers.len(), limits, "too many animation samplers", si.offset())?
-            require_object(si, "animation sampler must be an object")?
-            check_unique_keys(si, limits)?
-            let in_opt = si.opt_u64("input") catch { b => fail wrap_json_bad(b) }
-            let .Some(input) = in_opt else { fail Error.new(.MissingField, "animation sampler missing input", si.offset()) }
-            let out_opt = si.opt_u64("output") catch { b => fail wrap_json_bad(b) }
-            let .Some(output) = out_opt else { fail Error.new(.MissingField, "animation sampler missing output", si.offset()) }
-            let interp_str = si.str_or("interpolation", "LINEAR") catch { b => fail wrap_json_bad(b) }
-            let interpolation: AnimationInterpolation = match interp_str {
-                "LINEAR" => .Linear,
-                "STEP" => .Step,
-                "CUBICSPLINE" => .CubicSpline,
-                _ => fail Error.new(.InvalidValue, "unsupported animation interpolation", si.offset()),
-            }
-            samplers.push(AnimationSampler { input, output, interpolation })
-        }
-
-        let ch_opt = item.opt_field("channels") catch { b => fail wrap_json_bad(b) }
-        let .Some(carr) = ch_opt else { fail Error.new(.MissingField, "animation missing channels", item.offset()) }
-        require_array(carr, "animation.channels must be an array")?
+        let has_channels = false
         let channels: Vec<AnimationChannel> = []
-        let ccur = carr
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
         loop {
-            let cnext = ccur.next_elem() catch { b => fail wrap_json_bad(b) }
-            let .Some(ci) = cnext else { break }
-            check_limit(channels.len(), limits, "too many animation channels", ci.offset())?
-            require_object(ci, "animation channel must be an object")?
-            check_unique_keys(ci, limits)?
-            let sm_opt = ci.opt_u64("sampler") catch { b => fail wrap_json_bad(b) }
-            let .Some(sampler) = sm_opt else { fail Error.new(.MissingField, "animation channel missing sampler", ci.offset()) }
-            let tgt_opt = ci.opt_field("target") catch { b => fail wrap_json_bad(b) }
-            let .Some(tc) = tgt_opt else { fail Error.new(.MissingField, "animation channel missing target", ci.offset()) }
-            require_object(tc, "animation channel target must be an object")?
-            check_unique_keys(tc, limits)?
-            let target_node = tc.opt_u64("node") catch { b => fail wrap_json_bad(b) }
-            let path_opt = tc.opt_str("path") catch { b => fail wrap_json_bad(b) }
-            let .Some(path_str) = path_opt else { fail Error.new(.MissingField, "animation target missing path", tc.offset()) }
-            let target_path: AnimationPath = match path_str {
-                "translation" => .Translation,
-                "rotation" => .Rotation,
-                "scale" => .Scale,
-                "weights" => .Weights,
-                "pointer" => .Pointer,
-                _ => fail Error.new(.InvalidValue, "unsupported animation target.path", tc.offset()),
-            }
-            let target_pointer: Option<str> = .None
-            if opt_extensions_obj(tc, limits)? is .Some(tec) {
-                let ptr_ext_opt = tec.opt_field("KHR_animation_pointer") catch { b => fail wrap_json_bad(b) }
-                if ptr_ext_opt is .Some(pec) {
-                    require_object(pec, "KHR_animation_pointer must be an object")?
-                    check_unique_keys(pec, limits)?
-                    let ptr_opt = pec.opt_str("pointer") catch { b => fail wrap_json_bad(b) }
-                    let .Some(ptr_str) = ptr_opt else {
-                        fail Error.new(.MissingField, "KHR_animation_pointer missing required pointer string", pec.offset())
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "samplers") {
+                mark_known_key(mut seen_bits, 1, off)?
+                has_samplers = true
+                pull_enter_arr(mut p)?
+                loop {
+                    let snext = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                    if snext is .None { break }
+                    let sstart = p.offset()
+                    check_limit(samplers.len(), limits, "too many animation samplers", sstart)?
+                    pull_enter_obj(mut p)?
+                    let in_opt: Option<u64> = .None
+                    let out_opt: Option<u64> = .None
+                    let interpolation: AnimationInterpolation = .Linear
+                    let sseen: u64 = 0
+                    let sunk = UnkTracker.new()
+                    let scount: u64 = 0
+                    loop {
+                        let sn = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                        let .Some(sk) = sn else { break }
+                        let so = p.offset()
+                        check_limit(scount, limits, "object has too many keys", so)?
+                        if key_is(sk, "input") {
+                            mark_known_key(mut sseen, 0, so)?
+                            in_opt = .Some(pull_u64(mut p)?)
+                        } else if key_is(sk, "output") {
+                            mark_known_key(mut sseen, 1, so)?
+                            out_opt = .Some(pull_u64(mut p)?)
+                        } else if key_is(sk, "interpolation") {
+                            mark_known_key(mut sseen, 2, so)?
+                            let interp_str = pull_str(mut p)?
+                            interpolation = match interp_str {
+                                "LINEAR" => .Linear,
+                                "STEP" => .Step,
+                                "CUBICSPLINE" => .CubicSpline,
+                                _ => fail Error.new(.InvalidValue, "unsupported animation interpolation", so),
+                            }
+                        } else {
+                            sunk.record(sk, so)?
+                            pull_skip(mut p)?
+                        }
+                        scount += 1
                     }
-                    target_pointer = .Some(ptr_str)
+                    sunk.finish(src, sstart, limits)?
+                    let .Some(input) = in_opt else { fail Error.new(.MissingField, "animation sampler missing input", sstart) }
+                    let .Some(output) = out_opt else { fail Error.new(.MissingField, "animation sampler missing output", sstart) }
+                    samplers.push(AnimationSampler { input, output, interpolation })
                 }
+            } else if key_is(k, "channels") {
+                mark_known_key(mut seen_bits, 2, off)?
+                has_channels = true
+                pull_enter_arr(mut p)?
+                loop {
+                    let cnext = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                    if cnext is .None { break }
+                    let cstart = p.offset()
+                    check_limit(channels.len(), limits, "too many animation channels", cstart)?
+                    pull_enter_obj(mut p)?
+                    let sm_opt: Option<u64> = .None
+                    let has_tgt = false
+                    let target_node: Option<u64> = .None
+                    let target_path: AnimationPath = .Translation
+                    let target_pointer: Option<str> = .None
+                    let target_extensions_json: Option<str> = .None
+                    let target_extras_json: Option<str> = .None
+                    let cext_json: Option<str> = .None
+                    let cextras_json: Option<str> = .None
+                    let cseen: u64 = 0
+                    let cunk = UnkTracker.new()
+                    let ccount: u64 = 0
+                    loop {
+                        let cn = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                        let .Some(ck) = cn else { break }
+                        let co = p.offset()
+                        check_limit(ccount, limits, "object has too many keys", co)?
+                        if key_is(ck, "sampler") {
+                            mark_known_key(mut cseen, 0, co)?
+                            sm_opt = .Some(pull_u64(mut p)?)
+                        } else if key_is(ck, "target") {
+                            mark_known_key(mut cseen, 1, co)?
+                            has_tgt = true
+                            let ts = p.offset()
+                            pull_enter_obj(mut p)?
+                            let path_opt: Option<AnimationPath> = .None
+                            let tseen: u64 = 0
+                            let tunk = UnkTracker.new()
+                            let tcount: u64 = 0
+                            loop {
+                                let tn = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                let .Some(tk) = tn else { break }
+                                let to = p.offset()
+                                check_limit(tcount, limits, "object has too many keys", to)?
+                                if key_is(tk, "node") {
+                                    mark_known_key(mut tseen, 0, to)?
+                                    target_node = .Some(pull_u64(mut p)?)
+                                } else if key_is(tk, "path") {
+                                    mark_known_key(mut tseen, 1, to)?
+                                    let ps = pull_str(mut p)?
+                                    path_opt = .Some(match ps {
+                                        "translation" => .Translation,
+                                        "rotation" => .Rotation,
+                                        "scale" => .Scale,
+                                        "weights" => .Weights,
+                                        "pointer" => .Pointer,
+                                        _ => fail Error.new(.InvalidValue, "unsupported animation target.path", to),
+                                    })
+                                } else if key_is(tk, "extensions") {
+                                    mark_known_key(mut tseen, 2, to)?
+                                    let raw = pull_raw(mut p)?
+                                    let ep = std.json.Pull.new(raw)
+                                    let es = ep.offset()
+                                    pull_enter_obj(mut ep)?
+                                    let eseen: u64 = 0
+                                    let eunk = UnkTracker.new()
+                                    let ecount: u64 = 0
+                                    loop {
+                                        let en = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                        let .Some(ek) = en else { break }
+                                        let eo = ep.offset()
+                                        check_limit(ecount, limits, "object has too many keys", eo)?
+                                        if key_is(ek, "KHR_animation_pointer") {
+                                            mark_known_key(mut eseen, 0, eo)?
+                                            let ps2 = ep.offset()
+                                            pull_enter_obj(mut ep)?
+                                            let ptr_opt: Option<str> = .None
+                                            let pseen: u64 = 0
+                                            let punk = UnkTracker.new()
+                                            let pcount: u64 = 0
+                                            loop {
+                                                let pn = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                                let .Some(pk) = pn else { break }
+                                                let po = ep.offset()
+                                                check_limit(pcount, limits, "object has too many keys", po)?
+                                                if key_is(pk, "pointer") {
+                                                    mark_known_key(mut pseen, 0, po)?
+                                                    ptr_opt = .Some(pull_str(mut ep)?)
+                                                } else {
+                                                    punk.record(pk, po)?
+                                                    pull_skip(mut ep)?
+                                                }
+                                                pcount += 1
+                                            }
+                                            punk.finish(raw, ps2, limits)?
+                                            let .Some(ptr_str) = ptr_opt else {
+                                                fail Error.new(.MissingField, "KHR_animation_pointer missing required pointer string", ps2)
+                                            }
+                                            target_pointer = .Some(ptr_str)
+                                        } else {
+                                            eunk.record(ek, eo)?
+                                            pull_skip(mut ep)?
+                                        }
+                                        ecount += 1
+                                    }
+                                    eunk.finish(raw, es, limits)?
+                                    target_extensions_json = .Some(raw_bytes_to_str(raw, to)?)
+                                } else if key_is(tk, "extras") {
+                                    mark_known_key(mut tseen, 3, to)?
+                                    target_extras_json = .Some(pull_raw_str(mut p, to)?)
+                                } else {
+                                    tunk.record(tk, to)?
+                                    pull_skip(mut p)?
+                                }
+                                tcount += 1
+                            }
+                            tunk.finish(src, ts, limits)?
+                            let .Some(tp) = path_opt else { fail Error.new(.MissingField, "animation target missing path", ts) }
+                            target_path = tp
+                        } else if key_is(ck, "extensions") {
+                            mark_known_key(mut cseen, 2, co)?
+                            cext_json = .Some(pull_raw_str(mut p, co)?)
+                        } else if key_is(ck, "extras") {
+                            mark_known_key(mut cseen, 3, co)?
+                            cextras_json = .Some(pull_raw_str(mut p, co)?)
+                        } else {
+                            cunk.record(ck, co)?
+                            pull_skip(mut p)?
+                        }
+                        ccount += 1
+                    }
+                    cunk.finish(src, cstart, limits)?
+                    let .Some(sampler) = sm_opt else { fail Error.new(.MissingField, "animation channel missing sampler", cstart) }
+                    if !has_tgt { fail Error.new(.MissingField, "animation channel missing target", cstart) }
+                    channels.push(AnimationChannel {
+                        sampler, target_node, target_path, target_pointer,
+                        target_extensions_json, target_extras_json,
+                        extensions_json: cext_json, extras_json: cextras_json,
+                    })
+                }
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 3, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
             }
-            let target_extensions_json = opt_raw_json(tc, "extensions")?
-            let target_extras_json = opt_raw_json(tc, "extras")?
-            let extensions_json = opt_raw_json(ci, "extensions")?
-            let extras_json = opt_raw_json(ci, "extras")?
-            channels.push(AnimationChannel {
-                sampler, target_node, target_path, target_pointer,
-                target_extensions_json, target_extras_json,
-                extensions_json, extras_json,
-            })
+            count += 1
         }
-
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        unk.finish(src, obj_start, limits)?
+        if !has_samplers { fail Error.new(.MissingField, "animation missing samplers", obj_start) }
+        if !has_channels { fail Error.new(.MissingField, "animation missing channels", obj_start) }
         out.push(Animation { name, samplers, channels, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "animations must not be empty", arr.offset())?
+    require_non_empty(out.len(), "animations must not be empty", arr_off)?
     out
 }
 
-fn parse_attr_map(obj: std.json.Cursor, limits: Limits) -> Vec<Attribute> fails { Error } {
-    require_object(obj, "attribute map must be an object")?
-    check_unique_keys(obj, limits)?
+fn pull_attr_map(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Attribute> fails { Error } {
+    let obj_start = p.offset()
+    pull_enter_obj(mut p)?
     let out: Vec<Attribute> = []
-    let cur = obj
+    let overflow = false
     loop {
-        let next = cur.next_field() catch { b => fail wrap_json_bad(b) }
-        let .Some(fld) = next else { break }
-        check_limit(out.len(), limits, "too many attributes", fld.value.offset())?
-        let semantic = fld.key_str() catch { b => fail wrap_json_bad(b) }
-        let accessor = fld.value.as_u64() catch { b => fail wrap_json_bad(b) }
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(out.len(), limits, "too many attributes", off)?
+        let semantic = unescape_key_raw(k, off)?
+        if !overflow {
+            if out.len() < 8 {
+                for si in 0..out.len() {
+                    if out[si].semantic == semantic {
+                        fail Error.new(.DuplicateKey, "duplicate key in JSON object", off)
+                    }
+                }
+            } else {
+                overflow = true
+            }
+        }
+        let accessor = pull_u64(mut p)?
         out.push(Attribute { semantic, accessor })
     }
+    if overflow {
+        check_unique_keys_at(src, obj_start, limits)?
+    }
     out
 }
 
-fn parse_meshes(root: std.json.Cursor, limits: Limits) -> Vec<Mesh> fails { Error } {
-    let out: Vec<Mesh> = []
-    let opt = root.opt_field("meshes") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "meshes must be an array")?
-    let cur = arr
+fn pull_meshes(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Mesh> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
+    let out: Vec<Mesh> = Vec.with_capacity<Mesh>(estimate_obj_array_cap(src, arr_off, limits, 65536))
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many meshes", item.offset())?
-        require_object(item, "mesh entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let prims_opt = item.opt_field("primitives") catch { b => fail wrap_json_bad(b) }
-        let .Some(prims_arr) = prims_opt else { fail Error.new(.MissingField, "mesh missing primitives", item.offset()) }
-        require_array(prims_arr, "mesh.primitives must be an array")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many meshes", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
         let primitives: Vec<Primitive> = []
-        let pcur = prims_arr
+        let has_prims = false
+        let prims_off: u64 = obj_start
+        let weights: Vec<f64> = []
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let mcount: u64 = 0
         loop {
-            let pnext = pcur.next_elem() catch { b => fail wrap_json_bad(b) }
-            let .Some(pitem) = pnext else { break }
-            check_limit(primitives.len(), limits, "too many primitives", pitem.offset())?
-            require_object(pitem, "primitive must be an object")?
-            check_unique_keys(pitem, limits)?
-            let attr_opt = pitem.opt_field("attributes") catch { b => fail wrap_json_bad(b) }
-            let .Some(attr_obj) = attr_opt else { fail Error.new(.MissingField, "primitive missing attributes", pitem.offset()) }
-            let attributes = parse_attr_map(attr_obj, limits)?
-            let indices = pitem.opt_u64("indices") catch { b => fail wrap_json_bad(b) }
-            let material = pitem.opt_u64("material") catch { b => fail wrap_json_bad(b) }
-            let mode_code = pitem.u64_or("mode", 4) catch { b => fail wrap_json_bad(b) }
-            let .Some(mode) = PrimitiveMode.from_u64(mode_code) else { fail Error.new(.InvalidValue, "unsupported primitive.mode", pitem.offset()) }
-            let targets: Vec<Vec<Attribute>> = []
-            let tgt_opt = pitem.opt_field("targets") catch { b => fail wrap_json_bad(b) }
-            if tgt_opt is .Some(tarr) {
-                require_array(tarr, "primitive.targets must be an array")?
-                let tcur = tarr
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(mcount, limits, "object has too many keys", off)?
+            if key_is(k, "primitives") {
+                mark_known_key(mut seen_bits, 1, off)?
+                has_prims = true
+                prims_off = off
+                pull_enter_arr(mut p)?
                 loop {
-                    let tnext = tcur.next_elem() catch { b => fail wrap_json_bad(b) }
-                    let .Some(tobj) = tnext else { break }
-                    check_limit(targets.len(), limits, "too many morph targets", tobj.offset())?
-                    targets.push(parse_attr_map(tobj, limits)?)
-                }
-                require_non_empty(targets.len(), "primitive.targets must not be empty", tarr.offset())?
-            }
-            let variant_mappings: Vec<VariantMapping> = []
-            let draco: Option<DracoCompression> = .None
-            if opt_extensions_obj(pitem, limits)? is .Some(ec) {
-                let mv_opt = ec.opt_field("KHR_materials_variants") catch { b => fail wrap_json_bad(b) }
-                if mv_opt is .Some(mvc) {
-                    require_object(mvc, "primitive KHR_materials_variants must be an object")?
-                    check_unique_keys(mvc, limits)?
-                    let maps_opt = mvc.opt_field("mappings") catch { b => fail wrap_json_bad(b) }
-                    let .Some(marr) = maps_opt else {
-                        fail Error.new(.MissingField, "KHR_materials_variants missing required mappings", mvc.offset())
-                    }
-                    require_array(marr, "mappings must be an array")?
-                    let mcur = marr
+                    let pnext = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                    if pnext is .None { break }
+                    let pstart = p.offset()
+                    check_limit(primitives.len(), limits, "too many primitives", pstart)?
+                    pull_enter_obj(mut p)?
+                    let has_attrs = false
+                    let attributes: Vec<Attribute> = []
+                    let indices: Option<u64> = .None
+                    let material: Option<u64> = .None
+                    let mode: PrimitiveMode = .Triangles
+                    let targets: Vec<Vec<Attribute>> = []
+                    let variant_mappings: Vec<VariantMapping> = []
+                    let draco: Option<DracoCompression> = .None
+                    let pext_json: Option<str> = .None
+                    let pextras_json: Option<str> = .None
+                    let pseen: u64 = 0
+                    let punk = UnkTracker.new()
+                    let pcount: u64 = 0
                     loop {
-                        let mnext = mcur.next_elem() catch { b => fail wrap_json_bad(b) }
-                        let .Some(mi) = mnext else { break }
-                        check_limit(variant_mappings.len(), limits, "too many variant mappings", mi.offset())?
-                        require_object(mi, "variant mapping must be an object")?
-                        check_unique_keys(mi, limits)?
-                        let mat_opt = mi.opt_u64("material") catch { b => fail wrap_json_bad(b) }
-                        let .Some(mat_id) = mat_opt else { fail Error.new(.MissingField, "variant mapping missing material", mi.offset()) }
-                        let vs_opt = mi.opt_field("variants") catch { b => fail wrap_json_bad(b) }
-                        let .Some(vc) = vs_opt else { fail Error.new(.MissingField, "variant mapping missing variants", mi.offset()) }
-                        let v_ids = parse_u64_vec(vc, limits)?
-                        require_non_empty(v_ids.len(), "variant mapping variants must not be empty", vc.offset())?
-                        variant_mappings.push(VariantMapping { material: mat_id, variants: v_ids })
+                        let pfnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+                        let .Some(pk) = pfnext else { break }
+                        let po = p.offset()
+                        check_limit(pcount, limits, "object has too many keys", po)?
+                        if key_is(pk, "attributes") {
+                            mark_known_key(mut pseen, 0, po)?
+                            has_attrs = true
+                            attributes = pull_attr_map(mut p, src, limits)?
+                        } else if key_is(pk, "indices") {
+                            mark_known_key(mut pseen, 1, po)?
+                            indices = .Some(pull_u64(mut p)?)
+                        } else if key_is(pk, "material") {
+                            mark_known_key(mut pseen, 2, po)?
+                            material = .Some(pull_u64(mut p)?)
+                        } else if key_is(pk, "mode") {
+                            mark_known_key(mut pseen, 3, po)?
+                            let mode_code = pull_u64(mut p)?
+                            let .Some(pm) = PrimitiveMode.from_u64(mode_code) else { fail Error.new(.InvalidValue, "unsupported primitive.mode", po) }
+                            mode = pm
+                        } else if key_is(pk, "targets") {
+                            mark_known_key(mut pseen, 4, po)?
+                            pull_enter_arr(mut p)?
+                            loop {
+                                let tnext = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                                if tnext is .None { break }
+                                check_limit(targets.len(), limits, "too many morph targets", p.offset())?
+                                targets.push(pull_attr_map(mut p, src, limits)?)
+                            }
+                            require_non_empty(targets.len(), "primitive.targets must not be empty", po)?
+                        } else if key_is(pk, "extensions") {
+                            mark_known_key(mut pseen, 5, po)?
+                            let raw = pull_raw(mut p)?
+                            let ep = std.json.Pull.new(raw)
+                            let estart = ep.offset()
+                            pull_enter_obj(mut ep)?
+                            let eseen: u64 = 0
+                            let eunk = UnkTracker.new()
+                            let ecount: u64 = 0
+                            loop {
+                                let enext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                let .Some(ek) = enext else { break }
+                                let eoff = ep.offset()
+                                check_limit(ecount, limits, "object has too many keys", eoff)?
+                                if key_is(ek, "KHR_materials_variants") {
+                                    mark_known_key(mut eseen, 0, eoff)?
+                                    let mv_start = ep.offset()
+                                    pull_enter_obj(mut ep)?
+                                    let mv_seen: u64 = 0
+                                    let mv_unk = UnkTracker.new()
+                                    let mv_count: u64 = 0
+                                    let has_maps = false
+                                    let maps_off = mv_start
+                                    loop {
+                                        let mvnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                        let .Some(mk) = mvnext else { break }
+                                        let mo = ep.offset()
+                                        check_limit(mv_count, limits, "object has too many keys", mo)?
+                                        if key_is(mk, "mappings") {
+                                            mark_known_key(mut mv_seen, 0, mo)?
+                                            has_maps = true
+                                            maps_off = mo
+                                            pull_enter_arr(mut ep)?
+                                            loop {
+                                                let mnext = ep.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+                                                if mnext is .None { break }
+                                                let mi_start = ep.offset()
+                                                check_limit(variant_mappings.len(), limits, "too many variant mappings", mi_start)?
+                                                pull_enter_obj(mut ep)?
+                                                let mat_opt: Option<u64> = .None
+                                                let v_ids_opt: Option<Vec<u64>> = .None
+                                                let mi_seen: u64 = 0
+                                                let mi_unk = UnkTracker.new()
+                                                let mi_count: u64 = 0
+                                                loop {
+                                                    let minext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                                    let .Some(mik) = minext else { break }
+                                                    let mio = ep.offset()
+                                                    check_limit(mi_count, limits, "object has too many keys", mio)?
+                                                    if key_is(mik, "material") {
+                                                        mark_known_key(mut mi_seen, 0, mio)?
+                                                        mat_opt = .Some(pull_u64(mut ep)?)
+                                                    } else if key_is(mik, "variants") {
+                                                        mark_known_key(mut mi_seen, 1, mio)?
+                                                        let vids = pull_u64_vec(mut ep, limits)?
+                                                        require_non_empty(vids.len(), "variant mapping variants must not be empty", mio)?
+                                                        v_ids_opt = .Some(vids)
+                                                    } else {
+                                                        mi_unk.record(mik, mio)?
+                                                        pull_skip(mut ep)?
+                                                    }
+                                                    mi_count += 1
+                                                }
+                                                mi_unk.finish(raw, mi_start, limits)?
+                                                let .Some(mat_id) = mat_opt else { fail Error.new(.MissingField, "variant mapping missing material", mi_start) }
+                                                let .Some(v_ids) = v_ids_opt else { fail Error.new(.MissingField, "variant mapping missing variants", mi_start) }
+                                                variant_mappings.push(VariantMapping { material: mat_id, variants: v_ids })
+                                            }
+                                        } else {
+                                            mv_unk.record(mk, mo)?
+                                            pull_skip(mut ep)?
+                                        }
+                                        mv_count += 1
+                                    }
+                                    mv_unk.finish(raw, mv_start, limits)?
+                                    if !has_maps {
+                                        fail Error.new(.MissingField, "KHR_materials_variants missing required mappings", mv_start)
+                                    }
+                                    require_non_empty(variant_mappings.len(), "KHR_materials_variants.mappings must not be empty", maps_off)?
+                                } else if key_is(ek, "KHR_draco_mesh_compression") {
+                                    mark_known_key(mut eseen, 1, eoff)?
+                                    let dstart = ep.offset()
+                                    pull_enter_obj(mut ep)?
+                                    let bv_opt: Option<u64> = .None
+                                    let da_opt: Option<Vec<Attribute>> = .None
+                                    let dseen: u64 = 0
+                                    let dunk = UnkTracker.new()
+                                    let dcount: u64 = 0
+                                    loop {
+                                        let dnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                                        let .Some(dk) = dnext else { break }
+                                        let doff = ep.offset()
+                                        check_limit(dcount, limits, "object has too many keys", doff)?
+                                        if key_is(dk, "bufferView") {
+                                            mark_known_key(mut dseen, 0, doff)?
+                                            bv_opt = .Some(pull_u64(mut ep)?)
+                                        } else if key_is(dk, "attributes") {
+                                            mark_known_key(mut dseen, 1, doff)?
+                                            da_opt = .Some(pull_attr_map(mut ep, raw, limits)?)
+                                        } else {
+                                            dunk.record(dk, doff)?
+                                            pull_skip(mut ep)?
+                                        }
+                                        dcount += 1
+                                    }
+                                    dunk.finish(raw, dstart, limits)?
+                                    let .Some(bv_id) = bv_opt else { fail Error.new(.MissingField, "draco missing bufferView", dstart) }
+                                    let .Some(da) = da_opt else { fail Error.new(.MissingField, "draco missing attributes", dstart) }
+                                    draco = .Some(DracoCompression { buffer_view: bv_id, attributes: da })
+                                } else {
+                                    eunk.record(ek, eoff)?
+                                    pull_skip(mut ep)?
+                                }
+                                ecount += 1
+                            }
+                            eunk.finish(raw, estart, limits)?
+                            pext_json = .Some(raw_bytes_to_str(raw, po)?)
+                        } else if key_is(pk, "extras") {
+                            mark_known_key(mut pseen, 6, po)?
+                            pextras_json = .Some(pull_raw_str(mut p, po)?)
+                        } else {
+                            punk.record(pk, po)?
+                            pull_skip(mut p)?
+                        }
+                        pcount += 1
                     }
-                    require_non_empty(variant_mappings.len(), "KHR_materials_variants.mappings must not be empty", marr.offset())?
+                    punk.finish(src, pstart, limits)?
+                    if !has_attrs { fail Error.new(.MissingField, "primitive missing attributes", pstart) }
+                    primitives.push(Primitive { attributes, indices, material, mode, targets, variant_mappings, draco, extensions_json: pext_json, extras_json: pextras_json })
                 }
-                let dr_opt = ec.opt_field("KHR_draco_mesh_compression") catch { b => fail wrap_json_bad(b) }
-                if dr_opt is .Some(dc) {
-                    require_object(dc, "KHR_draco_mesh_compression must be an object")?
-                    check_unique_keys(dc, limits)?
-                    let bv_opt = dc.opt_u64("bufferView") catch { b => fail wrap_json_bad(b) }
-                    let .Some(bv_id) = bv_opt else { fail Error.new(.MissingField, "draco missing bufferView", dc.offset()) }
-                    let da_opt = dc.opt_field("attributes") catch { b => fail wrap_json_bad(b) }
-                    let .Some(dac) = da_opt else { fail Error.new(.MissingField, "draco missing attributes", dc.offset()) }
-                    draco = .Some(DracoCompression { buffer_view: bv_id, attributes: parse_attr_map(dac, limits)? })
-                }
+            } else if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "weights") {
+                mark_known_key(mut seen_bits, 2, off)?
+                let wv = pull_f64_vec(mut p, limits.max_items)?
+                require_non_empty(wv.len(), "mesh.weights must not be empty", off)?
+                weights = wv
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 3, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 4, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
             }
-            let extensions_json = opt_raw_json(pitem, "extensions")?
-            let extras_json = opt_raw_json(pitem, "extras")?
-            primitives.push(Primitive { attributes, indices, material, mode, targets, variant_mappings, draco, extensions_json, extras_json })
+            mcount += 1
         }
-        require_non_empty(primitives.len(), "mesh.primitives must not be empty", prims_arr.offset())?
-        let weights_opt = item.opt_field("weights") catch { b => fail wrap_json_bad(b) }
-        let weights: Vec<f64> = if weights_opt is .Some(wc) {
-            let wv = parse_f64_vec(wc, limits.max_items)?
-            require_non_empty(wv.len(), "mesh.weights must not be empty", wc.offset())?
-            wv
-        } else { [] }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        unk.finish(src, obj_start, limits)?
+        if !has_prims { fail Error.new(.MissingField, "mesh missing primitives", obj_start) }
+        require_non_empty(primitives.len(), "mesh.primitives must not be empty", prims_off)?
         out.push(Mesh { name, primitives, weights, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "meshes must not be empty", arr.offset())?
+    require_non_empty(out.len(), "meshes must not be empty", arr_off)?
     out
 }
 
-fn parse_nodes(root: std.json.Cursor, limits: Limits) -> Vec<Node> fails { Error } {
-    let out: Vec<Node> = []
-    let opt = root.opt_field("nodes") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "nodes must be an array")?
-    let cur = arr
+fn pull_nodes(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Node> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
+    let out: Vec<Node> = Vec.with_capacity<Node>(estimate_obj_array_cap(src, arr_off, limits, 65536))
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many nodes", item.offset())?
-        require_object(item, "node entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let mesh = item.opt_u64("mesh") catch { b => fail wrap_json_bad(b) }
-        let camera = item.opt_u64("camera") catch { b => fail wrap_json_bad(b) }
-        let skin = item.opt_u64("skin") catch { b => fail wrap_json_bad(b) }
-        let children_opt = item.opt_field("children") catch { b => fail wrap_json_bad(b) }
-        let children: Vec<u64> = if children_opt is .Some(cc) {
-            let cv = parse_u64_vec(cc, limits)?
-            require_non_empty(cv.len(), "node.children must not be empty", cc.offset())?
-            cv
-        } else { [] }
-
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many nodes", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let mesh: Option<u64> = .None
+        let camera: Option<u64> = .None
+        let skin: Option<u64> = .None
+        let children: Vec<u64> = []
         let has_trs = false
         let translation: [f64; 3] = [0.0, 0.0, 0.0]
-        let t_opt = item.opt_field("translation") catch { b => fail wrap_json_bad(b) }
-        if t_opt is .Some(tc) {
-            has_trs = true
-            let tv = parse_f64_vec(tc, 3)?
-            if tv.len() != 3 { fail Error.new(.InvalidValue, "node.translation must have 3 elements", tc.offset()) }
-            translation = [tv[0], tv[1], tv[2]]
-        }
-
         let rotation: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
-        let r_opt = item.opt_field("rotation") catch { b => fail wrap_json_bad(b) }
-        if r_opt is .Some(rc) {
-            has_trs = true
-            let rv = parse_f64_vec(rc, 4)?
-            if rv.len() != 4 { fail Error.new(.InvalidValue, "node.rotation must have 4 elements", rc.offset()) }
-            rotation = [rv[0], rv[1], rv[2], rv[3]]
-        }
-
         let scale: [f64; 3] = [1.0, 1.0, 1.0]
-        let s_opt = item.opt_field("scale") catch { b => fail wrap_json_bad(b) }
-        if s_opt is .Some(sc) {
-            has_trs = true
-            let sv = parse_f64_vec(sc, 3)?
-            if sv.len() != 3 { fail Error.new(.InvalidValue, "node.scale must have 3 elements", sc.offset()) }
-            scale = [sv[0], sv[1], sv[2]]
-        }
-
         let matrix: Option<[f64; 16]> = .None
-        let m_opt = item.opt_field("matrix") catch { b => fail wrap_json_bad(b) }
-        if m_opt is .Some(mc) {
-            if has_trs { fail Error.new(.InvalidValue, "node cannot specify both matrix and TRS properties", mc.offset()) }
-            let mv = parse_f64_vec(mc, 16)?
-            if mv.len() != 16 { fail Error.new(.InvalidValue, "node.matrix must have 16 elements", mc.offset()) }
-            matrix = .Some([
-                mv[0], mv[1], mv[2], mv[3],
-                mv[4], mv[5], mv[6], mv[7],
-                mv[8], mv[9], mv[10], mv[11],
-                mv[12], mv[13], mv[14], mv[15],
-            ])
-        }
-        let weights_opt = item.opt_field("weights") catch { b => fail wrap_json_bad(b) }
-        let weights: Vec<f64> = if weights_opt is .Some(wc) {
-            if mesh is .None {
-                fail Error.new(.InvalidValue, "node.weights requires node.mesh", wc.offset())
-            }
-            let wv = parse_f64_vec(wc, limits.max_items)?
-            require_non_empty(wv.len(), "node.weights must not be empty", wc.offset())?
-            wv
-        } else { [] }
-
+        let matrix_off: u64 = obj_start
+        let weights: Vec<f64> = []
+        let has_weights = false
+        let weights_off: u64 = obj_start
         let light: Option<u64> = .None
         let visible = true
-        if opt_extensions_obj(item, limits)? is .Some(ec) {
-            let lp_opt = ec.opt_field("KHR_lights_punctual") catch { b => fail wrap_json_bad(b) }
-            if lp_opt is .Some(lpc) {
-                require_object(lpc, "node KHR_lights_punctual must be an object")?
-                check_unique_keys(lpc, limits)?
-                let lid_opt = lpc.opt_u64("light") catch { b => fail wrap_json_bad(b) }
-                let .Some(lid) = lid_opt else { fail Error.new(.MissingField, "node KHR_lights_punctual missing light index", lpc.offset()) }
-                light = .Some(lid)
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let ncount: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(ncount, limits, "object has too many keys", off)?
+            if key_is(k, "mesh") {
+                mark_known_key(mut seen_bits, 1, off)?
+                mesh = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "translation") {
+                mark_known_key(mut seen_bits, 5, off)?
+                has_trs = true
+                translation = pull_f64_3(mut p, "node.translation must have 3 elements")?
+            } else if key_is(k, "rotation") {
+                mark_known_key(mut seen_bits, 6, off)?
+                has_trs = true
+                rotation = pull_f64_4(mut p, "node.rotation must have 4 elements")?
+            } else if key_is(k, "scale") {
+                mark_known_key(mut seen_bits, 7, off)?
+                has_trs = true
+                scale = pull_f64_3(mut p, "node.scale must have 3 elements")?
+            } else if key_is(k, "children") {
+                mark_known_key(mut seen_bits, 4, off)?
+                let cv = pull_u64_vec(mut p, limits)?
+                require_non_empty(cv.len(), "node.children must not be empty", off)?
+                children = cv
+            } else if key_is(k, "matrix") {
+                mark_known_key(mut seen_bits, 8, off)?
+                matrix_off = off
+                matrix = .Some(pull_f64_16(mut p, "node.matrix must have 16 elements")?)
+            } else if key_is(k, "camera") {
+                mark_known_key(mut seen_bits, 2, off)?
+                camera = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "skin") {
+                mark_known_key(mut seen_bits, 3, off)?
+                skin = .Some(pull_u64(mut p)?)
+            } else if key_is(k, "weights") {
+                mark_known_key(mut seen_bits, 9, off)?
+                has_weights = true
+                weights_off = off
+                let wv = pull_f64_vec(mut p, limits.max_items)?
+                require_non_empty(wv.len(), "node.weights must not be empty", off)?
+                weights = wv
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 10, off)?
+                let raw = pull_raw(mut p)?
+                let ep = std.json.Pull.new(raw)
+                let estart = ep.offset()
+                pull_enter_obj(mut ep)?
+                let eseen: u64 = 0
+                let eunk = UnkTracker.new()
+                let ecount: u64 = 0
+                loop {
+                    let enext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                    let .Some(ek) = enext else { break }
+                    let eoff = ep.offset()
+                    check_limit(ecount, limits, "object has too many keys", eoff)?
+                    if key_is(ek, "KHR_lights_punctual") {
+                        mark_known_key(mut eseen, 0, eoff)?
+                        let ls = ep.offset()
+                        pull_enter_obj(mut ep)?
+                        let lid_opt: Option<u64> = .None
+                        let lseen: u64 = 0
+                        let lunk = UnkTracker.new()
+                        let lcount: u64 = 0
+                        loop {
+                            let lnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                            let .Some(lk) = lnext else { break }
+                            let lo = ep.offset()
+                            check_limit(lcount, limits, "object has too many keys", lo)?
+                            if key_is(lk, "light") {
+                                mark_known_key(mut lseen, 0, lo)?
+                                lid_opt = .Some(pull_u64(mut ep)?)
+                            } else {
+                                lunk.record(lk, lo)?
+                                pull_skip(mut ep)?
+                            }
+                            lcount += 1
+                        }
+                        lunk.finish(raw, ls, limits)?
+                        let .Some(lid) = lid_opt else { fail Error.new(.MissingField, "node KHR_lights_punctual missing light index", ls) }
+                        light = .Some(lid)
+                    } else if key_is(ek, "KHR_node_visibility") {
+                        mark_known_key(mut eseen, 1, eoff)?
+                        let vs = ep.offset()
+                        pull_enter_obj(mut ep)?
+                        let vseen: u64 = 0
+                        let vunk = UnkTracker.new()
+                        let vcount: u64 = 0
+                        loop {
+                            let vnext = ep.next_field_key() catch { b => fail wrap_json_bad(b) }
+                            let .Some(vk) = vnext else { break }
+                            let vo = ep.offset()
+                            check_limit(vcount, limits, "object has too many keys", vo)?
+                            if key_is(vk, "visible") {
+                                mark_known_key(mut vseen, 0, vo)?
+                                visible = pull_bool(mut ep)?
+                            } else {
+                                vunk.record(vk, vo)?
+                                pull_skip(mut ep)?
+                            }
+                            vcount += 1
+                        }
+                        vunk.finish(raw, vs, limits)?
+                    } else {
+                        eunk.record(ek, eoff)?
+                        pull_skip(mut ep)?
+                    }
+                    ecount += 1
+                }
+                eunk.finish(raw, estart, limits)?
+                extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 11, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
             }
-            let vis_opt = ec.opt_field("KHR_node_visibility") catch { b => fail wrap_json_bad(b) }
-            if vis_opt is .Some(vc) {
-                require_object(vc, "KHR_node_visibility must be an object")?
-                check_unique_keys(vc, limits)?
-                visible = vc.bool_or("visible", true) catch { b => fail wrap_json_bad(b) }
-            }
+            ncount += 1
         }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        unk.finish(src, obj_start, limits)?
+        if has_trs && matrix is .Some(_) {
+            fail Error.new(.InvalidValue, "node cannot specify both matrix and TRS properties", matrix_off)
+        }
+        if has_weights && mesh is .None {
+            fail Error.new(.InvalidValue, "node.weights requires node.mesh", weights_off)
+        }
         out.push(Node { name, mesh, camera, skin, light, visible, children, translation, rotation, scale, matrix, weights, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "nodes must not be empty", arr.offset())?
+    require_non_empty(out.len(), "nodes must not be empty", arr_off)?
     out
 }
 
-fn parse_scenes(root: std.json.Cursor, limits: Limits) -> Vec<Scene> fails { Error } {
+fn pull_scenes(mut p: std.json.Pull, src: [u8], limits: Limits) -> Vec<Scene> fails { Error } {
+    let arr_off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<Scene> = []
-    let opt = root.opt_field("scenes") catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "scenes must be an array")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(item) = next else { break }
-        check_limit(out.len(), limits, "too many scenes", item.offset())?
-        require_object(item, "scene entry must be an object")?
-        check_unique_keys(item, limits)?
-        let name = item.opt_str("name") catch { b => fail wrap_json_bad(b) }
-        let nodes_opt = item.opt_field("nodes") catch { b => fail wrap_json_bad(b) }
-        let nodes: Vec<u64> = if nodes_opt is .Some(nc) {
-            let nv = parse_u64_vec(nc, limits)?
-            require_non_empty(nv.len(), "scene.nodes must not be empty", nc.offset())?
-            nv
-        } else { [] }
-        let extensions_json = opt_raw_json(item, "extensions")?
-        let extras_json = opt_raw_json(item, "extras")?
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let obj_start = p.offset()
+        check_limit(out.len(), limits, "too many scenes", obj_start)?
+        pull_enter_obj(mut p)?
+        let name: Option<str> = .None
+        let nodes: Vec<u64> = []
+        let extensions_json: Option<str> = .None
+        let extras_json: Option<str> = .None
+        let seen_bits: u64 = 0
+        let unk = UnkTracker.new()
+        let count: u64 = 0
+        loop {
+            let fnext = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+            let .Some(k) = fnext else { break }
+            let off = p.offset()
+            check_limit(count, limits, "object has too many keys", off)?
+            if key_is(k, "name") {
+                mark_known_key(mut seen_bits, 0, off)?
+                name = .Some(pull_str(mut p)?)
+            } else if key_is(k, "nodes") {
+                mark_known_key(mut seen_bits, 1, off)?
+                let nv = pull_u64_vec(mut p, limits)?
+                require_non_empty(nv.len(), "scene.nodes must not be empty", off)?
+                nodes = nv
+            } else if key_is(k, "extensions") {
+                mark_known_key(mut seen_bits, 2, off)?
+                extensions_json = .Some(pull_raw_str(mut p, off)?)
+            } else if key_is(k, "extras") {
+                mark_known_key(mut seen_bits, 3, off)?
+                extras_json = .Some(pull_raw_str(mut p, off)?)
+            } else {
+                unk.record(k, off)?
+                pull_skip(mut p)?
+            }
+            count += 1
+        }
+        unk.finish(src, obj_start, limits)?
         out.push(Scene { name, nodes, extensions_json, extras_json })
     }
-    require_non_empty(out.len(), "scenes must not be empty", arr.offset())?
+    require_non_empty(out.len(), "scenes must not be empty", arr_off)?
     out
 }

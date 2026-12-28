@@ -1,6 +1,6 @@
 namespace gltf
 
-// Shared low-level JSON cursor helpers, duplicate-key checking, raw extension/extras capture,
+// Shared low-level JSON pull/cursor helpers, duplicate-key checking, raw extension/extras capture,
 // and public parse / from_glb / check_required_extensions entry points.
 
 @cold
@@ -14,22 +14,6 @@ fn err_invalid_value(msg: str, offset: u64) -> Error {
 }
 
 @inline
-fn require_object(c: std.json.Cursor, msg: str) fails { Error } {
-    let kind = c.kind() catch { b => fail wrap_json_bad(b) }
-    if kind != .Object {
-        fail err_invalid_value(msg, c.offset())
-    }
-}
-
-@inline
-fn require_array(c: std.json.Cursor, msg: str) fails { Error } {
-    let kind = c.kind() catch { b => fail wrap_json_bad(b) }
-    if kind != .Array {
-        fail err_invalid_value(msg, c.offset())
-    }
-}
-
-@inline
 fn check_limit(count: u64, limits: Limits, label: str, offset: u64) fails { Error } {
     if count >= limits.max_items {
         fail Error.new(.LimitExceeded, label.clone(), offset)
@@ -40,6 +24,14 @@ fn check_limit(count: u64, limits: Limits, label: str, offset: u64) fails { Erro
 fn require_finite(v: f64, msg: str, offset: u64) fails { Error } {
     if !is_finite_f64(v) {
         fail err_invalid_value(msg, offset)
+    }
+}
+
+@inline
+fn require_object(c: std.json.Cursor, msg: str) fails { Error } {
+    let kind = c.kind() catch { b => fail wrap_json_bad(b) }
+    if kind != .Object {
+        fail err_invalid_value(msg, c.offset())
     }
 }
 
@@ -99,6 +91,11 @@ fn check_unique_keys(c: std.json.Cursor, limits: Limits) fails { Error } {
     }
 }
 
+@cold
+fn check_unique_keys_at(src: [u8], obj_start: u64, limits: Limits) fails { Error } {
+    check_unique_keys(std.json.Cursor.new(src[obj_start..src.len()]), limits)?
+}
+
 fn check_unique_keys_deep(c: std.json.Cursor, limits: Limits, depth: u64) fails { Error } {
     if depth > 64 {
         fail Error.new(.LimitExceeded, "JSON nesting exceeds maximum depth", c.offset())
@@ -153,62 +150,274 @@ fn check_unique_keys_deep(c: std.json.Cursor, limits: Limits, depth: u64) fails 
     }
 }
 
-fn opt_raw_json(c: std.json.Cursor, key: str) -> Option<str> fails { Error } {
-    let opt = c.opt_field(key) catch { b => fail wrap_json_bad(b) }
-    let .Some(fc) = opt else { return .None }
-    let raw_bytes = fc.raw() catch { b => fail wrap_json_bad(b) }
-    let s = std.text.from_utf8_slice(raw_bytes) catch {
-        std.Malformed { at } => fail Error.new(.InvalidUtf8, "invalid UTF-8 in raw JSON field", fc.offset() + at),
+@inline
+fn raw_bytes_to_str(raw: [u8], off: u64) -> str fails { Error } {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => fail Error.new(.InvalidUtf8, "invalid UTF-8 in raw JSON field", off + at),
     }
-    .Some(s)
 }
 
-fn parse_f64_vec(c: std.json.Cursor, max_len: u64) -> Vec<f64> fails { Error } {
-    require_array(c, "expected array of numbers")?
-    let out: Vec<f64> = []
-    let cur = c
-    loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(elem) = next else { break }
-        if out.len() >= max_len {
-            fail Error.new(.LimitExceeded, "numeric array exceeds limit", elem.offset())
+@inline
+fn pull_raw(mut p: std.json.Pull) -> [u8] fails { Error } {
+    p.read_raw() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_raw_str(mut p: std.json.Pull, off: u64) -> str fails { Error } {
+    let raw = pull_raw(mut p)?
+    raw_bytes_to_str(raw, off)?
+}
+
+@inline
+fn pull_u64(mut p: std.json.Pull) -> u64 fails { Error } {
+    p.read_u64() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_f64(mut p: std.json.Pull) -> f64 fails { Error } {
+    p.read_f64() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_bool(mut p: std.json.Pull) -> bool fails { Error } {
+    p.read_bool() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_str(mut p: std.json.Pull) -> str fails { Error } {
+    p.read_str() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_enter_obj(mut p: std.json.Pull) fails { Error } {
+    let kind = p.peek_kind() catch { b => fail wrap_json_bad(b) }
+    if kind != .Object {
+        fail Error.new(.InvalidValue, "entry must be an object", p.offset())
+    }
+    p.enter_object() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_enter_arr(mut p: std.json.Pull) fails { Error } {
+    let kind = p.peek_kind() catch { b => fail wrap_json_bad(b) }
+    if kind != .Array {
+        fail Error.new(.InvalidValue, "must be an array", p.offset())
+    }
+    p.enter_array() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn pull_skip(mut p: std.json.Pull) fails { Error } {
+    p.skip_value() catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn key_is(key_raw: [u8], want: str) -> bool {
+    std.json.key_eq(key_raw, want)
+}
+
+fn unescape_key_raw(key_raw: [u8], off: u64) -> str fails { Error } {
+    let has_esc = for i in 0..key_raw.len() {
+        if key_raw[i] == '\\' {
+            break true
         }
-        let v = elem.as_f64() catch { b => fail wrap_json_bad(b) }
-        require_finite(v, "non-finite float value in glTF", elem.offset())?
+    } else {
+        false
+    }
+    if !has_esc {
+        return std.text.from_utf8_slice(key_raw) catch {
+            std.Malformed { at } => fail Error.new(.InvalidUtf8, "invalid UTF-8 in JSON key", off + at),
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(key_raw.len() + 2)
+    buf.push_byte('"')
+    buf.push_bytes(key_raw)
+    buf.push_byte('"')
+    let at: u64 = 0
+    std.json.get_str(buf.view_of(), mut at) catch { b => fail wrap_json_bad(b) }
+}
+
+@inline
+fn mark_known_key(mut bits: u64, bit: u64, offset: u64) fails { Error } {
+    let mask = 1u64 << bit
+    if (bits & mask) != 0u64 {
+        fail Error.new(.DuplicateKey, "duplicate key in JSON object", offset)
+    }
+    bits = bits | mask
+}
+
+// Compact 25-byte lazy duplicate-key tracker for unknown JSON fields in Pull parsers.
+// Known schema keys use a zero-alloc u64 bitmask. Unknown keys stay in an inline Vec<str>
+// (zero heap allocation when absent); only objects with > 8 unknown keys fall back to
+// SipHash-2-4 `check_unique_keys_at` once the object closes.
+struct UnkTracker {
+    small: Vec<str>
+    overflow: bool
+}
+
+@inline
+fn UnkTracker.new() -> UnkTracker {
+    UnkTracker { small: [], overflow: false }
+}
+
+@cold
+fn UnkTracker.record(mut u: UnkTracker, key_raw: [u8], off: u64) fails { Error } {
+    if u.overflow { return }
+    let k = unescape_key_raw(key_raw, off)?
+    for si in 0..u.small.len() {
+        if u.small[si] == k {
+            fail Error.new(.DuplicateKey, "duplicate key in JSON object", off)
+        }
+    }
+    if u.small.len() < 8 {
+        u.small.push(move k)
+    } else {
+        u.overflow = true
+    }
+}
+
+@inline
+fn UnkTracker.finish(u: UnkTracker, src: [u8], obj_start: u64, limits: Limits) fails { Error } {
+    if u.overflow {
+        check_unique_keys_at(src, obj_start, limits)?
+    }
+}
+
+// Fast single-pass count of direct `{...}` elements in a JSON array when remaining input >= 16 KiB.
+// Eliminates repeated Vec doubling reallocs (especially critical for 2,840-byte Material structs).
+// Pure capacity hint: strict RFC 8259 parsing and validation still run in the Pull pass.
+fn estimate_obj_array_cap(src: [u8], arr_start: u64, limits: Limits, max_cap: u64) -> u64 {
+    if src.len() < arr_start || src.len() - arr_start < 16384 {
+        return 0
+    }
+    let pos = arr_start
+    while pos < src.len() && (src[pos] == ' ' || src[pos] == '\n' || src[pos] == '\r' || src[pos] == '\t') {
+        pos += 1
+    }
+    if pos >= src.len() || src[pos] != '[' {
+        return 0
+    }
+    pos += 1
+    let cap = if limits.max_items < max_cap { limits.max_items } else { max_cap }
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let objs: u64 = 0
+    while pos < src.len() {
+        let b = src[pos]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' {
+            if depth == 0 {
+                objs += 1
+                if objs >= cap { return cap }
+            }
+            depth += 1
+        } else if b == '}' {
+            if depth == 0 { return objs }
+            depth -= 1
+        } else if b == ']' && depth == 0 {
+            return objs
+        }
+        pos += 1
+    }
+    objs
+}
+
+fn pull_f64_into(mut p: std.json.Pull, mut dst: [f64], msg: str) fails { Error } {
+    let off = p.offset()
+    pull_enter_arr(mut p)?
+    let n: u64 = 0
+    loop {
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        if n >= dst.len() { fail Error.new(.InvalidValue, msg.clone(), off) }
+        let eoff = p.offset()
+        let v = pull_f64(mut p)?
+        require_finite(v, "non-finite float value in glTF", eoff)?
+        dst[n] = v
+        n += 1
+    }
+    if n != dst.len() { fail Error.new(.InvalidValue, msg.clone(), off) }
+}
+
+@inline
+fn pull_f64_2(mut p: std.json.Pull, msg: str) -> [f64; 2] fails { Error } {
+    let out: [f64; 2] = [0.0, 0.0]
+    pull_f64_into(mut p, mut out, msg)?
+    out
+}
+
+@inline
+fn pull_f64_3(mut p: std.json.Pull, msg: str) -> [f64; 3] fails { Error } {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    pull_f64_into(mut p, mut out, msg)?
+    out
+}
+
+@inline
+fn pull_f64_4(mut p: std.json.Pull, msg: str) -> [f64; 4] fails { Error } {
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pull_f64_into(mut p, mut out, msg)?
+    out
+}
+
+@inline
+fn pull_f64_16(mut p: std.json.Pull, msg: str) -> [f64; 16] fails { Error } {
+    let out: [f64; 16] = [0.0; 16]
+    pull_f64_into(mut p, mut out, msg)?
+    out
+}
+
+fn pull_f64_vec(mut p: std.json.Pull, max_len: u64) -> Vec<f64> fails { Error } {
+    pull_enter_arr(mut p)?
+    let out: Vec<f64> = []
+    loop {
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        let eoff = p.offset()
+        if out.len() >= max_len {
+            fail Error.new(.LimitExceeded, "numeric array exceeds limit", eoff)
+        }
+        let v = pull_f64(mut p)?
+        require_finite(v, "non-finite float value in glTF", eoff)?
         out.push(v)
     }
     out
 }
 
-fn parse_u64_vec(c: std.json.Cursor, limits: Limits) -> Vec<u64> fails { Error } {
-    require_array(c, "expected array of indices")?
+fn pull_u64_vec(mut p: std.json.Pull, limits: Limits) -> Vec<u64> fails { Error } {
+    pull_enter_arr(mut p)?
     let out: Vec<u64> = []
-    let cur = c
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(elem) = next else { break }
-        check_limit(out.len(), limits, "index array exceeds max_items", elem.offset())?
-        let v = elem.as_u64() catch { b => fail wrap_json_bad(b) }
-        out.push(v)
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        check_limit(out.len(), limits, "index array exceeds max_items", p.offset())?
+        out.push(pull_u64(mut p)?)
     }
     out
 }
 
-fn parse_str_vec(root: std.json.Cursor, key: str, limits: Limits) -> Vec<str> fails { Error } {
+fn pull_str_vec(mut p: std.json.Pull, limits: Limits) -> Vec<str> fails { Error } {
+    let off = p.offset()
+    pull_enter_arr(mut p)?
     let out: Vec<str> = []
-    let opt = root.opt_field(key) catch { b => fail wrap_json_bad(b) }
-    let .Some(arr) = opt else { return out }
-    require_array(arr, "expected array of strings")?
-    let cur = arr
     loop {
-        let next = cur.next_elem() catch { b => fail wrap_json_bad(b) }
-        let .Some(elem) = next else { break }
-        check_limit(out.len(), limits, "string array exceeds max_items", elem.offset())?
-        let s = elem.as_str() catch { b => fail wrap_json_bad(b) }
-        out.push(s)
+        let next = p.next_elem_kind() catch { b => fail wrap_json_bad(b) }
+        if next is .None { break }
+        check_limit(out.len(), limits, "string array exceeds max_items", p.offset())?
+        out.push(pull_str(mut p)?)
     }
     if out.len() == 0 {
-        fail Error.new(.InvalidValue, "array must not be empty", arr.offset())
+        fail Error.new(.InvalidValue, "array must not be empty", off)
     }
     out
 }
@@ -251,30 +460,119 @@ fn parse_raw(json_bytes: [u8], limits: Limits) -> Document fails { Error } {
     if json_bytes.len() > limits.max_json_bytes {
         fail Error.new(.LimitExceeded, "glTF JSON exceeds max_json_bytes", 0)
     }
-    let root = std.json.Cursor.new(json_bytes)
-    require_object(root, "glTF root must be a JSON object")?
-    check_unique_keys(root, limits)?
+    let p = std.json.Pull.new(json_bytes)
+    let root_start = p.offset()
+    let root_kind = p.peek_kind() catch { b => fail wrap_json_bad(b) }
+    if root_kind != .Object {
+        fail Error.new(.InvalidValue, "glTF root must be a JSON object", root_start)
+    }
+    p.enter_object() catch { b => fail wrap_json_bad(b) }
 
-    let asset = parse_asset(root, limits)?
-    let scene = root.opt_u64("scene") catch { b => fail wrap_json_bad(b) }
-    let scenes = parse_scenes(root, limits)?
-    let nodes = parse_nodes(root, limits)?
-    let meshes = parse_meshes(root, limits)?
-    let accessors = parse_accessors(root, limits)?
-    let buffer_views = parse_buffer_views(root, limits)?
-    let buffers = parse_buffers(root, limits)?
-    let materials = parse_materials(root, limits)?
-    let samplers = parse_samplers(root, limits)?
-    let images = parse_images(root, limits)?
-    let textures = parse_textures(root, limits)?
-    let cameras = parse_cameras(root, limits)?
-    let skins = parse_skins(root, limits)?
-    let animations = parse_animations(root, limits)?
-    let extensions_used = parse_str_vec(root, "extensionsUsed", limits)?
-    let extensions_required = parse_str_vec(root, "extensionsRequired", limits)?
-    let extensions_json = opt_raw_json(root, "extensions")?
-    let extras_json = opt_raw_json(root, "extras")?
-    let (lights, material_variants) = parse_root_extensions(root, limits)?
+    let asset_opt: Option<Asset> = .None
+    let scene: Option<u64> = .None
+    let scenes: Vec<Scene> = []
+    let nodes: Vec<Node> = []
+    let meshes: Vec<Mesh> = []
+    let accessors: Vec<Accessor> = []
+    let buffer_views: Vec<BufferView> = []
+    let buffers: Vec<Buffer> = []
+    let materials: Vec<Material> = []
+    let samplers: Vec<Sampler> = []
+    let images: Vec<Image> = []
+    let textures: Vec<Texture> = []
+    let cameras: Vec<Camera> = []
+    let skins: Vec<Skin> = []
+    let animations: Vec<Animation> = []
+    let lights: Vec<Light> = []
+    let material_variants: Vec<MaterialVariant> = []
+    let extensions_used: Vec<str> = []
+    let extensions_required: Vec<str> = []
+    let extensions_json: Option<str> = .None
+    let extras_json: Option<str> = .None
+
+    let seen_bits: u64 = 0
+    let unk = UnkTracker.new()
+    let count: u64 = 0
+
+    loop {
+        let next = p.next_field_key() catch { b => fail wrap_json_bad(b) }
+        let .Some(k) = next else { break }
+        let off = p.offset()
+        check_limit(count, limits, "object has too many keys", off)?
+        if key_is(k, "asset") {
+            mark_known_key(mut seen_bits, 0, off)?
+            asset_opt = .Some(pull_asset(mut p, json_bytes, limits)?)
+        } else if key_is(k, "scene") {
+            mark_known_key(mut seen_bits, 1, off)?
+            scene = .Some(pull_u64(mut p)?)
+        } else if key_is(k, "scenes") {
+            mark_known_key(mut seen_bits, 2, off)?
+            scenes = pull_scenes(mut p, json_bytes, limits)?
+        } else if key_is(k, "nodes") {
+            mark_known_key(mut seen_bits, 3, off)?
+            nodes = pull_nodes(mut p, json_bytes, limits)?
+        } else if key_is(k, "meshes") {
+            mark_known_key(mut seen_bits, 4, off)?
+            meshes = pull_meshes(mut p, json_bytes, limits)?
+        } else if key_is(k, "accessors") {
+            mark_known_key(mut seen_bits, 5, off)?
+            accessors = pull_accessors(mut p, json_bytes, limits)?
+        } else if key_is(k, "bufferViews") {
+            mark_known_key(mut seen_bits, 6, off)?
+            buffer_views = pull_buffer_views(mut p, json_bytes, limits)?
+        } else if key_is(k, "buffers") {
+            mark_known_key(mut seen_bits, 7, off)?
+            buffers = pull_buffers(mut p, json_bytes, limits)?
+        } else if key_is(k, "materials") {
+            mark_known_key(mut seen_bits, 8, off)?
+            materials = pull_materials(mut p, json_bytes, limits)?
+        } else if key_is(k, "samplers") {
+            mark_known_key(mut seen_bits, 9, off)?
+            samplers = pull_samplers(mut p, json_bytes, limits)?
+        } else if key_is(k, "images") {
+            mark_known_key(mut seen_bits, 10, off)?
+            images = pull_images(mut p, json_bytes, limits)?
+        } else if key_is(k, "textures") {
+            mark_known_key(mut seen_bits, 11, off)?
+            textures = pull_textures(mut p, json_bytes, limits)?
+        } else if key_is(k, "cameras") {
+            mark_known_key(mut seen_bits, 12, off)?
+            cameras = pull_cameras(mut p, json_bytes, limits)?
+        } else if key_is(k, "skins") {
+            mark_known_key(mut seen_bits, 13, off)?
+            skins = pull_skins(mut p, json_bytes, limits)?
+        } else if key_is(k, "animations") {
+            mark_known_key(mut seen_bits, 14, off)?
+            animations = pull_animations(mut p, json_bytes, limits)?
+        } else if key_is(k, "extensionsUsed") {
+            mark_known_key(mut seen_bits, 15, off)?
+            extensions_used = pull_str_vec(mut p, limits)?
+        } else if key_is(k, "extensionsRequired") {
+            mark_known_key(mut seen_bits, 16, off)?
+            extensions_required = pull_str_vec(mut p, limits)?
+        } else if key_is(k, "extensions") {
+            mark_known_key(mut seen_bits, 17, off)?
+            let raw = pull_raw(mut p)?
+            let (ls, mvs) = parse_root_extensions_raw(raw, limits)?
+            lights = ls
+            material_variants = mvs
+            extensions_json = .Some(raw_bytes_to_str(raw, off)?)
+        } else if key_is(k, "extras") {
+            mark_known_key(mut seen_bits, 18, off)?
+            extras_json = .Some(pull_raw_str(mut p, off)?)
+        } else {
+            unk.record(k, off)?
+            pull_skip(mut p)?
+        }
+        count += 1
+    }
+    if !p.at_end() {
+        fail Error.new(.InvalidJson, "trailing tokens after glTF root object", p.offset())
+    }
+    unk.finish(json_bytes, root_start, limits)?
+    let .Some(asset) = asset_opt else {
+        fail Error.new(.MissingField, "missing required top-level asset object", root_start)
+    }
 
     Document {
         asset, scene, scenes, nodes, meshes, accessors, buffer_views, buffers,
