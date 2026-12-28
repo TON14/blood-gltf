@@ -3,10 +3,15 @@ name: Benchmarks
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ['v*']
 
 permissions:
   contents: read
+
+concurrency:
+  group: benchmarks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   bench:
@@ -58,12 +63,12 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure g++, clang, and wasm-ld
+      - name: Ensure g++, clang, wasm-ld, and time
         run: |
           set -euo pipefail
-          if ! command -v g++ >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+          if ! command -v g++ >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1 || ! [ -x /usr/bin/time ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends g++ clang lld
+            sudo apt-get install -y --no-install-recommends g++ clang lld time
           fi
 
       - name: Run blood bench & head-to-head benchmark suite
@@ -78,3 +83,20 @@ jobs:
         with:
           name: benchmark-report
           path: benchmark-report.json
+
+  attach-report:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: bench
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download benchmark report artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: benchmark-report
+
+      - name: Attach benchmark-report.json to release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: benchmark-report.json
