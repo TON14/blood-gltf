@@ -12,6 +12,8 @@ import tempfile
 from collections import Counter, defaultdict
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+VALID_CLI_RCS = {0, 1, 3}
+INFRA_KINDS = {"CRASH", "IoError", "EMPTY"}
 
 TYPED_KHR_EXTS = {
     "KHR_texture_transform",
@@ -56,17 +58,35 @@ def blood_env() -> dict[str, str]:
     return env
 
 
+def normalize_kind(kind: str | None) -> str:
+    if not kind:
+        return ""
+    return kind.removeprefix("Kind.")
+
+
+def is_infra_failure(b: dict) -> bool:
+    return (
+        b.get("_rc") not in VALID_CLI_RCS
+        or normalize_kind(b.get("kind")) in INFRA_KINDS
+    )
+
+
 def stage_workspace(repo_root: str, work_dir: str, subdir_name: str, member_src: str, member_name: str) -> str:
-    build_root = os.path.join(work_dir, subdir_name)
+    abs_repo = os.path.abspath(repo_root)
+    abs_work = os.path.abspath(work_dir)
+    if os.path.commonpath([abs_repo, abs_work]) == abs_repo:
+        print(f"ERROR: work_dir ({abs_work}) must not be inside repo_root ({abs_repo})", file=sys.stderr)
+        sys.exit(2)
+    build_root = os.path.join(abs_work, subdir_name)
     if os.path.exists(build_root):
         shutil.rmtree(build_root)
     gltf_dst = os.path.join(build_root, "gltf")
     member_dst = os.path.join(build_root, member_name)
     os.makedirs(gltf_dst, exist_ok=True)
-    for entry in os.listdir(repo_root):
+    for entry in os.listdir(abs_repo):
         if entry in BUILD_EXCLUDES:
             continue
-        src_p = os.path.join(repo_root, entry)
+        src_p = os.path.join(abs_repo, entry)
         dst_p = os.path.join(gltf_dst, entry)
         if os.path.isdir(src_p):
             shutil.copytree(src_p, dst_p)
@@ -75,16 +95,30 @@ def stage_workspace(repo_root: str, work_dir: str, subdir_name: str, member_src:
     shutil.copytree(member_src, member_dst)
     with open(os.path.join(build_root, "workspace.blood"), "w", encoding="utf-8") as f:
         f.write(f'Workspace {{\n    members: ["gltf", "{member_name}"]\n}}\n')
-    lock_src = os.path.join(repo_root, "package.lock")
+    lock_src = os.path.join(abs_repo, "package.lock")
     if not os.path.isfile(lock_src):
-        print(f"ERROR: missing package.lock in {repo_root}", file=sys.stderr)
+        print(f"ERROR: missing package.lock in {abs_repo}", file=sys.stderr)
         sys.exit(2)
     shutil.copy2(lock_src, os.path.join(build_root, "package.lock"))
     return build_root
 
 
+def fetch_workspace_deps(build_root: str) -> None:
+    res = subprocess.run(
+        ["blood", "pkg", "fetch"],
+        cwd=build_root,
+        env=blood_env(),
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        print("BLOOD PKG FETCH FAILED:\n", res.stdout, res.stderr, file=sys.stderr)
+        sys.exit(2)
+
+
 def build_oracle_cli(repo_root: str, work_dir: str, out_bin: str) -> str:
     build_root = stage_workspace(repo_root, work_dir, "oracle_build", os.path.join(SCRIPT_DIR, "cli"), "cli")
+    fetch_workspace_deps(build_root)
     os.makedirs(os.path.dirname(os.path.abspath(out_bin)), exist_ok=True)
     res = subprocess.run(
         ["blood", "build", "gltf_oracle_cli.main", "--release", "-o", os.path.abspath(out_bin)],
@@ -107,6 +141,9 @@ def load_expected_diffs(path: str | None) -> dict[str, dict]:
     diffs = data.get("diffs", {})
     if not isinstance(diffs, dict):
         raise ValueError(f"invalid expected_strictness_diffs format in {path}")
+    for k, v in diffs.items():
+        if not isinstance(v, dict) or not v.get("kind"):
+            raise ValueError(f"expected_strictness_diffs entry {k!r} missing required 'kind'")
     return diffs
 
 
@@ -132,10 +169,20 @@ def run_blood(bin_path: str, path: str, rt_out: str | None = None, extra_flag: s
     else:
         cmd = [bin_path, path] + ([rt_out] if rt_out else [])
     res = subprocess.run(cmd, capture_output=True, text=True)
-    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "{}"
+    lines = res.stdout.strip().splitlines()
+    if not lines:
+        return {
+            "ok": False,
+            "parse_ok": False,
+            "kind": "CRASH",
+            "msg": f"rc={res.returncode} empty stdout stderr={res.stderr[:200]}",
+            "_rc": res.returncode,
+        }
     try:
-        data = json.loads(line)
-    except json.JSONDecodeError:
+        data = json.loads(lines[-1])
+        if not isinstance(data, dict):
+            raise ValueError("top-level JSON is not an object")
+    except (json.JSONDecodeError, ValueError):
         data = {
             "ok": False,
             "parse_ok": False,
@@ -161,15 +208,19 @@ def read_doc_exts(path: str) -> set[str]:
             with open(path, "rb") as f:
                 raw = f.read()
             if len(raw) < 20:
-                return set()
+                raise ValueError(f"GLB shorter than 20 bytes ({len(raw)})")
             jlen = struct.unpack_from("<I", raw, 12)[0]
+            if 20 + jlen > len(raw):
+                raise ValueError(f"GLB JSON chunk exceeds file size ({jlen})")
             doc = json.loads(raw[20 : 20 + jlen].decode("utf-8"))
         else:
             with open(path, "r", encoding="utf-8") as f:
                 doc = json.load(f)
+        if not isinstance(doc, dict):
+            raise ValueError("glTF root JSON is not an object")
         return set(doc.get("extensionsUsed", [])) | set(doc.get("extensionsRequired", []))
-    except Exception:
-        return set()
+    except Exception as exc:
+        raise RuntimeError(f"failed to parse extensions manifest from {path}: {exc}") from exc
 
 
 def sample_variant(path: str) -> str:
@@ -225,6 +276,7 @@ def evaluate_suite(
             "passed": 0,
             "failed": 0,
             "unexpected_failed": 0,
+            "infra_failed": 0,
             "expected_strictness_diffs": [],
             "false_accepts": [],
             "skipped": 0,
@@ -246,6 +298,7 @@ def evaluate_suite(
     failed = []
     expected_hits = []
     false_accepts = []
+    infra_failed = 0
     rt_entries = []
     rt_meta = {}
     sem_failures = []
@@ -260,11 +313,16 @@ def evaluate_suite(
             v = val[p]
             rel = rel_for(p, base_dirs)
             var = sample_variant(p)
+            kind_short = normalize_kind(b.get("kind"))
+            infra_bad = is_infra_failure(b)
 
             ok = False
             reason = None
             is_false_accept = False
-            if mode == "expect_ok":
+            if infra_bad:
+                infra_failed += 1
+                reason = f"INFRA_FAIL rc={b.get('_rc')} {b.get('kind','')}: {b.get('msg','')[:90]}"
+            elif mode == "expect_ok":
                 if not v["ok"]:
                     skipped += 1
                     continue
@@ -299,16 +357,27 @@ def evaluate_suite(
                         variant_stats[var][1] += 1
                         r = f"RT_ENCODE_FAIL: {b.get('rt_err','')[:80]}"
                         reason_counts[r] += 1
-                        failed.append({"file": rel, "reason": r, "val_codes": v["codes"], "blood": b, "expected": False, "false_accept": False})
+                        failed.append({"file": rel, "reason": r, "val_codes": v["codes"], "blood": b, "expected": False, "false_accept": False, "infra": False})
                     else:
                         rt_entries.append({"path": rt_file, "baseDir": os.path.dirname(os.path.abspath(p))})
                         rt_meta[rt_file] = (rel, b.get("digest"), b.get("rt_digest"), var)
             else:
-                is_expected = (not is_false_accept) and (mode == "match") and (rel in expected_diffs) and (not b.get("ok")) and v["ok"]
+                exp_entry = expected_diffs.get(rel)
+                is_expected = (
+                    (not infra_bad)
+                    and (not is_false_accept)
+                    and (mode == "match")
+                    and (exp_entry is not None)
+                    and (not b.get("ok"))
+                    and v["ok"]
+                    and (kind_short == exp_entry["kind"])
+                )
+                if exp_entry is not None and not is_expected and not infra_bad and not is_false_accept and mode == "match":
+                    reason = f"STRICTNESS_KIND_MISMATCH got={kind_short} want={exp_entry['kind']} ({b.get('msg','')[:80]})"
                 if is_false_accept:
                     false_accepts.append({"file": rel, "reason": reason, "val_codes": v["codes"]})
                 if is_expected:
-                    expected_hits.append({"file": rel, "kind": b.get("kind", ""), "msg": b.get("msg", "")})
+                    expected_hits.append({"file": rel, "kind": kind_short, "msg": b.get("msg", "")})
                 else:
                     variant_stats[var][1] += 1
                     reason_counts[reason] += 1
@@ -316,9 +385,10 @@ def evaluate_suite(
                     "file": rel,
                     "reason": reason,
                     "val_codes": v["codes"],
-                    "blood": {"ok": b.get("ok"), "parse_ok": b.get("parse_ok"), "kind": b.get("kind"), "msg": b.get("msg", "")},
+                    "blood": {"ok": b.get("ok"), "parse_ok": b.get("parse_ok"), "kind": b.get("kind"), "msg": b.get("msg", ""), "rc": b.get("_rc")},
                     "expected": is_expected,
                     "false_accept": is_false_accept,
+                    "infra": infra_bad,
                 })
 
         rt_passed = 0
@@ -342,7 +412,7 @@ def evaluate_suite(
     print(
         f"\n=== {name}: {passed}/{total} MATCH "
         f"({len(expected_hits)} expected strictness diffs, {len(unexpected)} unexpected FAIL, "
-        f"{len(false_accepts)} false_accept, {skipped} skipped_by_validator) ==="
+        f"{len(false_accepts)} false_accept, {infra_failed} infra_fail, {skipped} skipped_by_validator) ==="
     )
     if len(variant_stats) > 1:
         print("By variant:")
@@ -366,6 +436,7 @@ def evaluate_suite(
         "passed": passed,
         "failed": len(failed),
         "unexpected_failed": len(unexpected),
+        "infra_failed": infra_failed,
         "expected_strictness_diffs": expected_hits,
         "false_accepts": false_accepts,
         "skipped": skipped,
@@ -390,18 +461,27 @@ def evaluate_draco(samples_dir: str, bin_path: str, max_fail_show: int = 25):
     passed = 0
     failed = []
     prims_total = 0
+    pos_total = 0
+    idx_total = 0
     for p in draco_models:
         res = run_blood(bin_path, p, extra_flag="--verify-draco")
         rel = rel_for(p, [samples_dir])
-        if res.get("ok") and res.get("_rc") == 0:
+        dp = int(res.get("draco_prims", 0))
+        pp = int(res.get("primitives_with_pos", 0))
+        tp = int(res.get("total_positions", 0))
+        ti = int(res.get("total_indices", 0))
+        rt_ok = bool(res.get("roundtrip_ok"))
+        if res.get("ok") and res.get("_rc") == 0 and not is_infra_failure(res) and dp > 0 and pp >= dp and tp > 0 and rt_ok:
             passed += 1
-            prims_total += int(res.get("draco_prims", 0))
+            prims_total += dp
+            pos_total += tp
+            idx_total += ti
         else:
-            failed.append({"file": rel, "kind": res.get("kind", ""), "msg": res.get("msg", "")})
+            failed.append({"file": rel, "kind": res.get("kind", ""), "msg": res.get("msg", ""), "draco_prims": dp, "total_positions": tp, "roundtrip_ok": rt_ok})
     total = len(draco_models)
-    print(f"\n=== Draco (KHR_draco_mesh_compression): {passed}/{total} PASS ({len(failed)} FAIL, {prims_total} primitives decoded) ===")
+    print(f"\n=== Draco (KHR_draco_mesh_compression): {passed}/{total} PASS ({len(failed)} FAIL, {prims_total} prims, {pos_total} positions, {idx_total} indices) ===")
     for f in failed[:max_fail_show]:
-        print(f"  FAIL {f['file']} -> {f['kind']}: {f['msg']}")
+        print(f"  FAIL {f['file']} -> {f['kind']}: {f['msg']} (prims={f['draco_prims']} pos={f['total_positions']} rt={f['roundtrip_ok']})")
     return {
         "name": "Draco (KHR_draco_mesh_compression)",
         "passed": passed,
@@ -409,6 +489,8 @@ def evaluate_draco(samples_dir: str, bin_path: str, max_fail_show: int = 25):
         "unexpected_failed": len(failed),
         "total": total,
         "draco_prims": prims_total,
+        "total_positions": pos_total,
+        "total_indices": idx_total,
         "failures": failed,
         "empty_suite": False,
     }
@@ -477,9 +559,9 @@ def main() -> None:
                 [args.asset_gen_dir], mode="expect_fail", max_fail_show=args.max_fail,
             )
             results.extend([r1, r2])
-            if r1["empty_suite"] or r1["unexpected_failed"] > 0 or r1["false_accepts"]:
+            if r1["empty_suite"] or r1["unexpected_failed"] > 0 or r1["false_accepts"] or r1["infra_failed"] > 0:
                 hard_fail = True
-            if r2["empty_suite"] or r2["unexpected_failed"] > 0 or r2["false_accepts"]:
+            if r2["empty_suite"] or r2["unexpected_failed"] > 0 or r2["false_accepts"] or r2["infra_failed"] > 0:
                 hard_fail = True
 
         if args.full_samples:
@@ -503,7 +585,7 @@ def main() -> None:
             failed_meshopt = [f["file"] for f in r3["failures"] if f["file"] in meshopt_rels]
             r3["meshopt_models"] = {"total": len(meshopt_rels), "passed": len(meshopt_rels) - len(failed_meshopt), "failed": len(failed_meshopt)}
             results.append(r3)
-            if r3["empty_suite"] or r3["unexpected_failed"] > 0 or r3["false_accepts"] or r3["rt_failed"] > 0 or r3["sem_failed"] > 0:
+            if r3["empty_suite"] or r3["unexpected_failed"] > 0 or r3["false_accepts"] or r3["infra_failed"] > 0 or r3["rt_failed"] > 0 or r3["sem_failed"] > 0:
                 hard_fail = True
 
         if args.validator_tests:
@@ -540,7 +622,7 @@ def main() -> None:
             for sr in (rb, rt_ext, ro_ext):
                 for hit in sr["expected_strictness_diffs"]:
                     matched_expected_files.add(hit["file"])
-                if sr["empty_suite"] or sr["unexpected_failed"] > 0 or sr["false_accepts"]:
+                if sr["empty_suite"] or sr["unexpected_failed"] > 0 or sr["false_accepts"] or sr["infra_failed"] > 0:
                     hard_fail = True
             stale = sorted(set(expected_diffs.keys()) - matched_expected_files)
             if stale:

@@ -30,13 +30,13 @@ python3 conformance/run.py --wasm-smoke-only --wasm-out /tmp/gltf_smoke.wasm
 | `KhronosGroup/glTF-Asset-Generator` `Output/Negative` | **14 / 14 PASS** *(2 skipped by validator)* |
 | `KhronosGroup/glTF-Sample-Assets` (**all 157 models**, all 16 variants + 24 bundled) | **377 / 377 PASS (0 FAIL)** *(meshopt sample models: 6 / 6)* |
 | Lossless round-trip (`encode_document` / `encode_glb_with_chunks`) → `gltf-validator` + structural digest diff | **377 / 377 PASS (0 semantic diffs)** |
-| `KHR_draco_mesh_compression` (`glTF-Sample-Assets`, all **18** Draco models incl. `ABeautifulGame.glb`, `CarConcept.gltf`, `MorphPrimitivesTest.gltf`) | **18 / 18 PASS (377 primitives decoded)** (`validate_with_limits`, `validate_buffers`, `encode_document`, zero Draco remnants) |
+| `KHR_draco_mesh_compression` (`glTF-Sample-Assets`, all **18** Draco models incl. `ABeautifulGame.glb`, `CarConcept.gltf`, `MorphPrimitivesTest.gltf`) | **18 / 18 PASS (377 prims, 672,010 positions, 2,765,346 indices)** (`validate_with_limits`, `validate_buffers`, `encode_document` re-parse & re-validate, zero Draco remnants) |
 | `glTF-Validator` `test/base` (263 cases) | **258 / 263 MATCH** *(0 false accepts; 5 documented strictness diffs below)* |
 | `glTF-Validator` `test/ext` (16 typed `KHR_*`, 89 cases) | **86 / 89 MATCH** *(0 false accepts; 3 documented strictness diffs below)* |
 | `glTF-Validator` `test/ext` (other 6 exts incl. `KHR_animation_pointer`, 30 cases) | **29 / 30 MATCH** *(0 false accepts; 1 documented strictness diff below)* |
-| Numeric parity (`conformance/judge/verify_numeric.py` vs `cgltf` + `numpy`) | **381 models, 0 FAIL** *(5 meshopt fallback skipped; 99,183 accessors, 23,078 uint arrays, 381 world mats, 196 skins, 3,265 anim channels, 268 tex transforms, 238 smooth normals/AABBs, 2 signed-norm clamps)* |
+| Numeric parity (`conformance/judge/verify_numeric.py` vs `cgltf` + `numpy`) | **386 models, 0 FAIL** *(99,224 accessors, 23,088 uint arrays, 386 world mats, 24,180 mesh bounds, 196 skins [2 codec-skipped], 3,266 anim channels, 270 tex transforms, 239 smooth normals/AABBs, 2 signed-norm clamps)* |
 | Deep value-level round-trip & idempotence (`verify_deep_roundtrip.py`) | **386 / 386 PASS** *(0 diffs, 0 non-idempotent)* |
-| Error-code parity vs `glTF-Validator` (`verify_deep_roundtrip.py`) | **164 exact, 130 both_ok, 9 known strict, 0 unexpected, 0 false_accept, 0 wrong_reason** *(79 codes unmapped in `CODE_MAP`, both reject)* |
+| Error-code parity vs `glTF-Validator` (`verify_deep_roundtrip.py`) | **164 exact, 130 both_ok, 9 known strict, 0 unexpected, 0 false_accept, 0 wrong_reason** *(79 validator cases with unmapped error codes; both reject)* |
 | Hostile resource bombs (`fuzz_and_bombs.py`) | **7 / 7 PASS** *(0 timeouts)* |
 | Structural fuzzing (`fuzz_and_bombs.py`, seed `20261227`) | **20,000 cases, 0 crashes** *(2,664 accepted, 17,336 rejected)* |
 | `blood test` (unit, Khronos, extensions, meshopt E2E, Draco E2E & negative controls, `KHR_animation_pointer`, mutation round-trip, `validate_buffers`, adversarial, property) | **64 / 64 PASS** (0 fail / skip / refuse) |
@@ -64,7 +64,7 @@ Enumerated in [`conformance/judge/expected_strictness_diffs.json`](conformance/j
 ### Scope & Known Limits
 
 - **Meshopt byte-exact reference:** `conformance/run.py` validates schema, loading, and round-trip of the 6 `glTF-Meshopt*` sample models; the earlier `v0.6.0` byte-exact decompression comparison (86 / 86 bufferViews vs C++ `zeux/meshoptimizer v1.3`) is not re-run by `conformance/run.py` because `meshoptimizer` is not cloned in CI.
-- **Validator error-code mapping:** All 382 `glTF-Validator` cases match (or are one of the 9 stricter rejections above) with 0 false accepts; 79 validator error codes are not yet mapped in `verify_deep_roundtrip.py`'s `CODE_MAP` (both `blood-gltf` and `gltf-validator` reject those cases).
+- **Validator error-code mapping:** All 382 `glTF-Validator` cases match (or are one of the 9 stricter rejections above) with 0 false accepts; 79 validator cases have unmapped error codes in `verify_deep_roundtrip.py`'s `CODE_MAP` (both `blood-gltf` and `gltf-validator` reject those cases).
 - **`cgltf` signed-norm clamping quirk:** Upstream `cgltf.h` omits `[-1.0, 1.0]` clamping for signed normalized `BYTE`/`SHORT` (`-128/127`, `-32768/32767`); `verify_numeric.py` clamps `cgltf`'s reference output per glTF 2.0 §3.6.2.1 and confirms `blood-gltf` clamps both (`norm_all_types.glb`).
 - **Asset-Generator skips:** `gltf-validator` itself rejects 1 `Output/Positive` and 2 `Output/Negative` fixtures, so those 3 are skipped by the differential suite.
 - **Blender parity:** `conformance/judge/blender_check.py` is optional (`--with-blender`) and not run in GitHub Actions.

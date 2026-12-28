@@ -112,6 +112,7 @@ def main() -> None:
         if args.e2e_glb:
             print(f"=== Blender E2E Consumer Import: {args.e2e_glb} ===")
             info, err = run_blender(args.e2e_glb, os.path.join(tmp, "e2e.json"))
+            ok = False
             if not info:
                 print("  FAIL:", err)
                 fails += 1
@@ -120,7 +121,7 @@ def main() -> None:
                 print(f"  {'PASS' if ok else 'FAIL'} {info}")
                 if not ok:
                     fails += 1
-            results.append({"name": "e2e_consumer", "info": info, "err": err})
+            results.append({"name": "e2e_consumer", "ok": ok, "info": info, "err": err})
 
         print(f"\n=== Blender Round-Trip Parity ({len(TEST_MODEL_RELS)} models, render_diff={args.render_diff}) ===")
         for name, rel in TEST_MODEL_RELS:
@@ -130,7 +131,12 @@ def main() -> None:
                 fails += 1
                 continue
             rt_p = os.path.join(tmp, f"{name}_rt.glb")
-            r = subprocess.run([args.blood_cli, orig_p, rt_p], capture_output=True, text=True)
+            try:
+                r = subprocess.run([args.blood_cli, orig_p, rt_p], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                print(f"  FAIL {name}: blood rt timed out")
+                fails += 1
+                continue
             if r.returncode != 0 or not os.path.exists(rt_p):
                 print(f"  FAIL {name}: blood rt failed rc={r.returncode}")
                 fails += 1

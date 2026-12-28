@@ -54,10 +54,16 @@ for (const item of items) {
         }
         const resPath = path.resolve(baseDir, decoded);
         const rel = path.relative(baseDir, resPath);
-        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
           throw new Error('external URI escapes asset directory');
         }
-        return new Uint8Array(fs.readFileSync(resPath));
+        const realBase = fs.realpathSync(baseDir);
+        const realRes = fs.realpathSync(resPath);
+        const realRel = path.relative(realBase, realRes);
+        if (realRel === '..' || realRel.startsWith('..' + path.sep) || path.isAbsolute(realRel)) {
+          throw new Error('external URI symlink escapes asset directory');
+        }
+        return new Uint8Array(fs.readFileSync(realRes));
       },
       maxIssues: 100,
     });

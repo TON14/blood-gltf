@@ -41,8 +41,8 @@ static const char* type_name(cgltf_type t) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: cgltf_dump <file> [--meta-only]\n");
+    if (argc != 2) {
+        fprintf(stderr, "usage: cgltf_dump <file>\n");
         return 2;
     }
     const char* path = argv[1];
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     cgltf_result val_res = cgltf_validate(data);
     cgltf_result buf_res = cgltf_load_buffers(&opts, data, path);
     if (buf_res != cgltf_result_success) {
-        printf("{\"ok\":true,\"parse_res\":0,\"validate_res\":%d,\"buf_res\":%d,\"nodes\":[],\"accessors\":[]}\n",
+        printf("{\"ok\":true,\"parse_res\":0,\"validate_res\":%d,\"buf_res\":%d,\"world_matrices\":[],\"accessors\":[]}\n",
                (int)val_res, (int)buf_res);
         cgltf_free(data);
         return 0;
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
                has_bv ? "true" : "false",
                acc->is_sparse ? "true" : "false");
         if (is_meshopt || nc == 0 || acc->count == 0) {
-            printf(",\"floats\":null,\"uints\":null}");
+            printf(",\"floats\":null,\"floats_ok\":true,\"uints\":null,\"uints_ok\":true}");
             continue;
         }
         /* Dump exact floats using cgltf_accessor_read_float */
@@ -108,25 +108,36 @@ int main(int argc, char** argv) {
             }
         }
         printf("],\"floats_ok\":%s", ok_f ? "true" : "false");
-        /* For scalar integer or VEC4 u8/u16, also dump exact uints */
+        /* For scalar integer or VEC4 u8/u16, buffer uints first so failed reads never emit uninitialized bytes. */
         if ((acc->type == cgltf_type_scalar || acc->type == cgltf_type_vec4) &&
             !acc->normalized &&
             (acc->component_type == cgltf_component_type_r_8u ||
              acc->component_type == cgltf_component_type_r_16u ||
              acc->component_type == cgltf_component_type_r_32u)) {
-            printf(",\"uints\":[");
-            cgltf_uint utmp[16];
-            for (size_t k = 0; k < acc->count; ++k) {
-                cgltf_accessor_read_uint(acc, k, utmp, nc);
-                if (k > 0) putchar(',');
-                for (size_t c = 0; c < nc; ++c) {
-                    if (c > 0) putchar(',');
-                    printf("%u", (unsigned)utmp[c]);
+            size_t total_u = acc->count * nc;
+            cgltf_uint* ubuf = (cgltf_uint*)malloc(total_u * sizeof(cgltf_uint));
+            int ok_u = (ubuf != NULL) ? 1 : 0;
+            if (ubuf != NULL) {
+                for (size_t k = 0; k < acc->count; ++k) {
+                    if (!cgltf_accessor_read_uint(acc, k, ubuf + k * nc, nc)) {
+                        ok_u = 0;
+                        break;
+                    }
                 }
             }
-            putchar(']');
+            if (ok_u) {
+                printf(",\"uints\":[");
+                for (size_t j = 0; j < total_u; ++j) {
+                    if (j > 0) putchar(',');
+                    printf("%u", (unsigned)ubuf[j]);
+                }
+                printf("],\"uints_ok\":true");
+            } else {
+                printf(",\"uints\":null,\"uints_ok\":false");
+            }
+            free(ubuf);
         } else {
-            printf(",\"uints\":null");
+            printf(",\"uints\":null,\"uints_ok\":true");
         }
         putchar('}');
     }

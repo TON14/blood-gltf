@@ -71,13 +71,36 @@ fn has_meshopt_bv(doc: gltf.Document) -> bool {
     false
 }
 
-fn has_meshopt_fallback(doc: gltf.Document) -> bool {
+fn has_only_placeholder_buffers(doc: gltf.Document) -> bool {
+    if doc.buffers.len() == 0 { return false }
+    let saw_placeholder = false
     for i in 0..doc.buffers.len() {
-        if doc.buffers[i].uri is .None && gltf.is_meshopt_fallback_buffer(doc.buffers[i]) {
-            return true
+        let b = doc.buffers[i]
+        if b.uri is .Some(_) { return false }
+        if gltf.is_meshopt_fallback_buffer(b) { return false }
+        saw_placeholder = true
+    }
+    saw_placeholder
+}
+
+fn check_no_draco_remnants(doc: gltf.Document) fails { gltf.Error } {
+    for mi in 0..doc.meshes.len() {
+        for pi in 0..doc.meshes[mi].primitives.len() {
+            if doc.meshes[mi].primitives[pi].draco is .Some(_) {
+                fail gltf.Error.new(.InvalidValue, "Draco extension remnant left after decompression", mi)
+            }
         }
     }
-    false
+    for i in 0..doc.extensions_used.len() {
+        if doc.extensions_used[i] == "KHR_draco_mesh_compression" {
+            fail gltf.Error.new(.InvalidValue, "KHR_draco_mesh_compression left in extensionsUsed", i)
+        }
+    }
+    for i in 0..doc.extensions_required.len() {
+        if doc.extensions_required[i] == "KHR_draco_mesh_compression" {
+            fail gltf.Error.new(.InvalidValue, "KHR_draco_mesh_compression left in extensionsRequired", i)
+        }
+    }
 }
 
 fn acc_uses_meshopt(doc: gltf.Document, acc_idx: u64) -> bool {
@@ -211,7 +234,7 @@ fn verify_draco(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
         },
     }
     let limits = gltf.Limits.default()
-    let res: Result<u64, gltf.Error> = provide { ArgDirLoader } {
+    let res: Result<(u64, u64, u64, u64), gltf.Error> = provide { ArgDirLoader } {
         try {
             let (doc_in, bin) = if is_glb_path(path) {
                 let glb = gltf.parse_glb(raw.view_of(), limits)?
@@ -236,42 +259,59 @@ fn verify_draco(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
             let (doc_out, bufs) = gltf.resolve_all_buffers_and_draco_with(move doc_in, bin.view_of(), limits)?
             gltf.validate_with_limits(doc_out, .None, limits)?
             gltf.validate_buffers(doc_out, bufs.view_of(), limits)?
-            let remaining: u64 = 0
+            check_no_draco_remnants(doc_out)?
+
+            let prims_with_pos: u64 = 0
+            let total_positions: u64 = 0
+            let total_indices: u64 = 0
             for mi in 0..doc_out.meshes.len() {
-                for pi in 0..doc_out.meshes[mi].primitives.len() {
-                    if doc_out.meshes[mi].primitives[pi].draco is .Some(_) {
-                        remaining = remaining + 1
+                let prims = doc_out.meshes[mi].primitives.view_of()
+                for pi in 0..prims.len() {
+                    let p = prims[pi]
+                    let pos_idx_opt = gltf.primitive_attribute(p, "POSITION")
+                    let .Some(pos_idx) = pos_idx_opt else {
+                        fail gltf.Error.new(.MissingField, "decoded Draco mesh primitive missing POSITION", mi)
+                    }
+                    let pos = gltf.accessor_vec3_in(doc_out, bufs.view_of(), pos_idx, limits)?
+                    if pos.len() == 0 {
+                        fail gltf.Error.new(.InvalidValue, "decoded POSITION accessor is empty", pos_idx)
+                    }
+                    for vi in 0..pos.len() {
+                        let v = pos[vi]
+                        if !gltf.is_finite_f64(v[0].to_f64()) || !gltf.is_finite_f64(v[1].to_f64()) || !gltf.is_finite_f64(v[2].to_f64()) {
+                            fail gltf.Error.new(.InvalidValue, "decoded POSITION contains non-finite value", pos_idx)
+                        }
+                    }
+                    prims_with_pos = prims_with_pos + 1
+                    total_positions = total_positions + pos.len()
+                    if p.indices is .Some(ia) {
+                        let ids = gltf.accessor_indices_in(doc_out, bufs.view_of(), ia, limits)?
+                        total_indices = total_indices + ids.len()
                     }
                 }
             }
-            if remaining > 0 {
-                fail gltf.Error.new(.InvalidValue, "Draco extension remnant left after decompression", remaining)
+            if prims_with_pos < draco_prims || total_positions == 0 {
+                fail gltf.Error.new(.InvalidValue, "decoded Draco geometry counts are zero", 0)
             }
-            for i in 0..doc_out.extensions_used.len() {
-                if doc_out.extensions_used[i] == "KHR_draco_mesh_compression" {
-                    fail gltf.Error.new(.InvalidValue, "KHR_draco_mesh_compression left in extensionsUsed", i)
-                }
-            }
-            for i in 0..doc_out.extensions_required.len() {
-                if doc_out.extensions_required[i] == "KHR_draco_mesh_compression" {
-                    fail gltf.Error.new(.InvalidValue, "KHR_draco_mesh_compression left in extensionsRequired", i)
-                }
-            }
-            let _ = gltf.encode_document(doc_out)?
-            .Ok(draco_prims)
+
+            let encoded = gltf.encode_document(doc_out)?
+            let reparsed = gltf.parse(encoded.view_of(), limits)?
+            gltf.validate_with_limits(reparsed, .None, limits)?
+            check_no_draco_remnants(reparsed)?
+            .Ok((draco_prims, prims_with_pos, total_positions, total_indices))
         } catch {
             e => .Err(e),
         }
     }
     match move res {
-        .Ok(cnt) => {
-            write_line("{\"ok\":true,\"draco_prims\":$cnt}\n")
+        .Ok((cnt, prims_pos, total_pos, total_idx)) => {
+            write_line("{\"ok\":true,\"draco_prims\":$cnt,\"primitives_with_pos\":$prims_pos,\"total_positions\":$total_pos,\"total_indices\":$total_idx,\"roundtrip_ok\":true}\n")
             0
         },
         .Err(err) => {
             let ks = std.text.show(err.kind)
             let mj = std.json.encode(err.message)
-            write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj}\n")
+            write_line("{\"ok\":false,\"kind\":\"$ks\",\"msg\":$mj,\"roundtrip_ok\":false}\n")
             1
         },
     }
@@ -303,27 +343,22 @@ fn run_one(path: str, roundtrip_out: Option<str>) -> u8 needs { std.sys.Fs, std.
             },
             .Ok((doc, bin, extra_chunks)) => {
                 let codec_meshopt = has_meshopt_bv(doc)
-                let has_fb = has_meshopt_fallback(doc)
                 let digest_before = digest_json(doc, extra_chunks.len())
                 let ext_used_j = json_str_array(doc.extensions_used.view_of())
                 let ext_req_j = json_str_array(doc.extensions_required.view_of())
                 let deep_res: Result<(), gltf.Error> = provide { ArgDirLoader } {
                     try {
-                        if has_fb {
-                            let _ = gltf.world_matrices(doc)?
-                        } else {
-                            let bufs = gltf.resolve_all_buffers(doc, bin.view_of(), limits)?
-                            run_deep_extract(doc, bufs.view_of(), limits)?
-                            for ii in 0..doc.images.len() {
-                                let img = doc.images[ii]
-                                if img.buffer_view is .Some(bv_i) {
-                                    if bv_i < doc.buffer_views.len() && doc.buffer_views[bv_i].meshopt is .Some(_) {
-                                        continue
-                                    }
+                        let bufs = gltf.resolve_all_buffers_with(doc, bin.view_of(), limits)?
+                        run_deep_extract(doc, bufs.view_of(), limits)?
+                        for ii in 0..doc.images.len() {
+                            let img = doc.images[ii]
+                            if img.buffer_view is .Some(bv_i) {
+                                if bv_i < doc.buffer_views.len() && doc.buffer_views[bv_i].meshopt is .Some(_) {
+                                    continue
                                 }
-                                let (mime, img_bytes) = gltf.resolve_image_with(doc, bufs.view_of(), ii, limits)?
-                                gltf.validate_image_bytes(mime, img_bytes.view_of())?
                             }
+                            let (mime, img_bytes) = gltf.resolve_image_with(doc, bufs.view_of(), ii, limits)?
+                            gltf.validate_image_bytes(mime, img_bytes.view_of())?
                         }
                         .Ok(())
                     } catch {
@@ -391,11 +426,10 @@ fn run_one(path: str, roundtrip_out: Option<str>) -> u8 needs { std.sys.Fs, std.
                 let digest_before = digest_json(doc, 0)
                 let ext_used_j = json_str_array(doc.extensions_used.view_of())
                 let ext_req_j = json_str_array(doc.extensions_required.view_of())
-                let has_glb_placeholder = doc.buffers.len() > 0 && doc.buffers[0].uri is .None
-                let has_fb = has_meshopt_fallback(doc)
+                let only_placeholders = has_only_placeholder_buffers(doc)
                 let deep_res: Result<(), gltf.Error> = provide { ArgDirLoader } {
                     try {
-                        if has_glb_placeholder || has_fb {
+                        if only_placeholders {
                             let _ = gltf.world_matrices(doc)?
                         } else {
                             let bufs = gltf.resolve_all_buffers_with(doc, [], limits)?
@@ -915,12 +949,8 @@ fn dump_numeric(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
                 1
             },
             .Ok((doc, bin)) => {
-                if has_meshopt_fallback(doc) {
-                    write_line("{\"ok\":true,\"skip_meshopt_fallback\":true,\"world_matrices\":[],\"accessors\":[]}\n")
-                    return 0
-                }
                 let bufs_res: Result<Vec<Vec<u8>>, gltf.Error> = provide { ArgDirLoader } {
-                    try { .Ok(gltf.resolve_all_buffers(doc, bin.view_of(), limits)?) } catch { e => .Err(e) }
+                    try { .Ok(gltf.resolve_all_buffers_with(doc, bin.view_of(), limits)?) } catch { e => .Err(e) }
                 }
                 match move bufs_res {
                     .Err(err) => {
@@ -943,8 +973,8 @@ fn dump_numeric(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
                 1
             },
             .Ok(doc) => {
-                if has_meshopt_fallback(doc) || (doc.buffers.len() > 0 && doc.buffers[0].uri is .None) {
-                    write_line("{\"ok\":true,\"skip_meshopt_fallback\":true,\"world_matrices\":[],\"accessors\":[]}\n")
+                if has_only_placeholder_buffers(doc) {
+                    write_line("{\"ok\":true,\"skip_placeholder\":true,\"world_matrices\":[],\"accessors\":[]}\n")
                     return 0
                 }
                 let bufs_res: Result<Vec<Vec<u8>>, gltf.Error> = provide { ArgDirLoader } {
@@ -1016,13 +1046,17 @@ pub fn main() -> u8 {
             write_line("usage: gltf_oracle_cli [--dump-numeric|--dump-rt|--verify-draco] <file> [roundtrip_out]\n")
             return 2
         }
-        if args[0] == "--dump-numeric" && args.len() >= 2 {
-            return dump_numeric(args[1])
-        }
-        if args[0] == "--dump-rt" && args.len() >= 2 {
-            return dump_roundtrip_json(args[1])
-        }
-        if args[0] == "--verify-draco" && args.len() >= 2 {
+        if args[0] == "--dump-numeric" || args[0] == "--dump-rt" || args[0] == "--verify-draco" {
+            if args.len() < 2 {
+                write_line("usage: gltf_oracle_cli [--dump-numeric|--dump-rt|--verify-draco] <file> [roundtrip_out]\n")
+                return 2
+            }
+            if args[0] == "--dump-numeric" {
+                return dump_numeric(args[1])
+            }
+            if args[0] == "--dump-rt" {
+                return dump_roundtrip_json(args[1])
+            }
             return verify_draco(args[1])
         }
         let rt: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }

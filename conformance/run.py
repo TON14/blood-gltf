@@ -36,9 +36,24 @@ def git_head(path: str) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def fetch_git_sparse(name: str, url: str, commit: str, sparse_paths: list[str], dst: str) -> None:
+def sparse_paths_ready(dst: str, sparse_paths: list[str]) -> bool:
+    for sp in sparse_paths:
+        p = os.path.join(dst, sp)
+        if os.path.isdir(p):
+            with os.scandir(p) as it:
+                if not any(it):
+                    return False
+        elif os.path.isfile(p):
+            if os.path.getsize(p) == 0:
+                return False
+        else:
+            return False
+    return True
+
+
+def fetch_git_sparse(name: str, url: str, commit: str, sparse_paths: list[str], dst: str, sparse_kind: str = "dir") -> None:
     cur = git_head(dst)
-    if cur == commit and all(os.path.exists(os.path.join(dst, sp)) for sp in sparse_paths):
+    if cur == commit and sparse_paths_ready(dst, sparse_paths):
         print(f"Reusing cached {name} @ {commit[:12]}", flush=True)
         return
     if os.path.exists(dst):
@@ -51,14 +66,16 @@ def fetch_git_sparse(name: str, url: str, commit: str, sparse_paths: list[str], 
         patterns = []
         for sp in sparse_paths:
             sp_clean = sp.strip("/")
-            # Use --no-cone so both directories ("Models") and single files ("cgltf.h") work uniformly.
-            patterns.append(f"/{sp_clean}" if "." in os.path.basename(sp_clean) else f"/{sp_clean}/")
+            # Explicit sparse_kind avoids misclassifying directory basenames containing '.'.
+            patterns.append(f"/{sp_clean}" if sparse_kind == "file" else f"/{sp_clean}/")
         run_cmd(["git", "-C", dst, "sparse-checkout", "set", "--no-cone", *patterns])
     run_cmd(["git", "-C", dst, "fetch", "--depth", "1", "--filter=blob:none", "origin", commit])
     run_cmd(["git", "-C", dst, "checkout", "-q", "--detach", "FETCH_HEAD"])
     got = git_head(dst)
     if got != commit:
         raise RuntimeError(f"{name}: checked out {got}, expected {commit}")
+    if not sparse_paths_ready(dst, sparse_paths):
+        raise RuntimeError(f"{name}: sparse paths missing or empty: {sparse_paths}")
 
 
 def fetch_validator_npm(pkg: str, version: str, dst: str) -> str:
@@ -94,7 +111,7 @@ def render_summary(report: dict) -> str:
             continue
         if name == "Draco (KHR_draco_mesh_compression)":
             st = f"{s['passed']}/{s['total']} PASS" if s["failed"] == 0 and s["total"] > 0 else f"{s['passed']}/{s['total']} ({s['failed']} FAIL)"
-            lines.append(f"| {name} | {st} | {s.get('draco_prims', 0)} primitives decoded |")
+            lines.append(f"| {name} | {st} | {s.get('draco_prims', 0)} primitives, {s.get('total_positions', 0)} positions, {s.get('total_indices', 0)} indices |")
             continue
         tot = s.get("total", 0)
         passed = s.get("passed", 0)
@@ -144,7 +161,8 @@ def render_summary(report: dict) -> str:
     fz = report.get("fuzz")
     if fz:
         bomb_pass = sum(1 for b in fz["bombs"] if b[1] == "PASS")
-        lines.append(f"| Resource bombs | {bomb_pass}/{len(fz['bombs'])} PASS | 0 timeouts |")
+        timeouts = sum(1 for b in fz["bombs"] if b[1] == "TIMEOUT")
+        lines.append(f"| Resource bombs | {bomb_pass}/{len(fz['bombs'])} PASS | {timeouts} timeouts |")
         if fz.get("fuzz"):
             ff = fz["fuzz"]
             lines.append(
@@ -158,9 +176,10 @@ def render_summary(report: dict) -> str:
 
     strict_summary = next((s for s in report.get("oracle", []) if s.get("name") == "_strictness_diff_summary"), None)
     if strict_summary:
+        total_false_accepts = sum(len(s.get("false_accepts", [])) for s in report.get("oracle", []) if s.get("name") != "_strictness_diff_summary")
         lines.extend([
             "",
-            f"### Strictness Diffs ({strict_summary['matched']}/{strict_summary['expected_total']} documented diffs matched, 0 false accepts)",
+            f"### Strictness Diffs ({strict_summary['matched']}/{strict_summary['expected_total']} documented diffs matched, {total_false_accepts} false accepts)",
         ])
         if strict_summary.get("stale_expected_diffs"):
             lines.append(f"- Stale expected diffs (now match validator): `{', '.join(strict_summary['stale_expected_diffs'])}`")
@@ -209,13 +228,14 @@ def main() -> None:
             os.makedirs(work_dir, exist_ok=True)
             out_wasm = os.path.abspath(args.wasm_out) if args.wasm_out else os.path.join(work_dir, "gltf_smoke.wasm")
             ws = ro_mod.stage_workspace(repo_root, work_dir, "wasm_build", os.path.join(CONFORMANCE_DIR, "wasm_smoke"), "wasm_smoke")
+            ro_mod.fetch_workspace_deps(ws)
             os.makedirs(os.path.dirname(out_wasm), exist_ok=True)
             run_cmd(
                 ["blood", "build", "gltf_wasm_smoke", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "z", "-o", out_wasm],
                 cwd=ws,
                 env=blood_env(),
             )
-            run_cmd([sys.executable, os.path.join(CONFORMANCE_DIR, "check_wasm_imports.py"), out_wasm])
+            run_cmd([sys.executable, os.path.join(CONFORMANCE_DIR, "check_wasm_imports.py"), "--require-export", "gltf_wasm_smoke", out_wasm])
         finally:
             temp_ctx.cleanup()
         return
@@ -232,7 +252,10 @@ def main() -> None:
         for name, cfg in upstreams.items():
             if not cfg.get("fetch", False):
                 continue
-            fetch_git_sparse(name, cfg["url"], cfg["commit"], cfg.get("sparse_paths", []), os.path.join(cache_dir, name))
+            fetch_git_sparse(
+                name, cfg["url"], cfg["commit"], cfg.get("sparse_paths", []),
+                os.path.join(cache_dir, name), cfg.get("sparse_kind", "dir"),
+            )
         val_cfg = upstreams["glTF-Validator"]
         fetched_nm = fetch_validator_npm(val_cfg["npm_package"], val_cfg["npm_version"], os.path.join(cache_dir, "validator"))
         samples_dir = args.samples_dir or os.path.join(cache_dir, "glTF-Sample-Assets", "Models")
@@ -301,6 +324,9 @@ def main() -> None:
         deep_rt_json = os.path.join(work_dir, "deep_rt.json")
         fuzz_json = os.path.join(work_dir, "fuzz.json")
         blender_json = os.path.join(work_dir, "blender.json")
+        for stale in (oracle_json, numeric_json, deep_rt_json, fuzz_json, blender_json):
+            if os.path.exists(stale):
+                os.unlink(stale)
 
         # 4. Differential oracle (AssetGen + Sample-Assets + round-trip + glTF-Validator + Draco).
         oracle_proc = run_cmd(

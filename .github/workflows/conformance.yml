@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: conformance-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   conformance:
@@ -84,6 +84,14 @@ jobs:
           ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure lld and clang are installed
+        run: |
+          set -euo pipefail
+          if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends lld clang
+          fi
 
       - name: Install numpy
         run: python3 -m pip install --quiet numpy

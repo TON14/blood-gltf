@@ -11,6 +11,32 @@ import sys
 from collections import Counter
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+VALID_CLI_RCS = {0, 1, 3}
+INFRA_KINDS = {"CRASH", "IoError", "EMPTY"}
+
+TYPED_KHR_EXTS = {
+    "KHR_texture_transform",
+    "KHR_lights_punctual",
+    "KHR_node_visibility",
+    "KHR_mesh_quantization",
+    "KHR_animation_pointer",
+    "KHR_materials_unlit",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_dispersion",
+    "KHR_materials_clearcoat",
+    "KHR_materials_sheen",
+    "KHR_materials_specular",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+    "KHR_materials_iridescence",
+    "KHR_materials_anisotropy",
+    "KHR_materials_variants",
+    "KHR_meshopt_compression",
+    "EXT_meshopt_compression",
+    "KHR_draco_mesh_compression",
+    "KHR_texture_basisu",
+}
 
 # Defaults omitted by glTF 2.0 encoders when equal to spec default.
 OBJ_DEFAULTS = {
@@ -194,7 +220,13 @@ def num_close(a, b) -> bool:
 
 
 def is_default(key, val, parent_path: str) -> bool:
-    if key == "extensions" and isinstance(val, dict) and len(val) == 0:
+    if any(seg == "extras" or seg.startswith("extras[") for seg in parent_path.split(".")):
+        return False
+    if ".extensions." in parent_path:
+        ext_name = parent_path.rsplit(".extensions.", 1)[1].split(".", 1)[0]
+        if ext_name not in TYPED_KHR_EXTS:
+            return False
+    if key == "extensions" and parent_path == "$" and isinstance(val, dict) and len(val) == 0:
         return True
     if key == "pbrMetallicRoughness" and isinstance(val, dict):
         return all(is_default(k, v, parent_path + ".pbr") for k, v in val.items())
@@ -268,11 +300,17 @@ def run_deep_roundtrip(blood_cli: str, synthetic_dir: str, bundled_dir: str, sam
         rel = rel_for(p, base_dirs)
         r = subprocess.run([blood_cli, "--dump-rt", p], capture_output=True, text=True)
         if not r.stdout.strip():
-            val_diffs.append((rel, ["EMPTY_OUTPUT"]))
+            val_diffs.append((rel, [f"EMPTY_OUTPUT rc={r.returncode}"]))
             continue
-        data = json.loads(r.stdout)
-        if not data.get("ok"):
-            val_diffs.append((rel, [f"ERR {data.get('kind')}: {data.get('msg','')}"]))
+        try:
+            data = json.loads(r.stdout)
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON is not an object")
+        except (json.JSONDecodeError, ValueError):
+            val_diffs.append((rel, [f"INVALID_JSON rc={r.returncode}"]))
+            continue
+        if r.returncode not in VALID_CLI_RCS or not data.get("ok"):
+            val_diffs.append((rel, [f"ERR rc={r.returncode} {data.get('kind')}: {data.get('msg','')}"]))
             continue
         if not data.get("idempotent"):
             non_idem.append(rel)
@@ -318,23 +356,39 @@ def run_code_parity(blood_cli: str, val_tests_dir: str, validate_mjs: str, node_
         rel = os.path.relpath(p, val_tests_dir).replace(os.sep, "/")
         v = val[p]
         r = subprocess.run([blood_cli, p], capture_output=True, text=True)
-        b = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {"ok": False, "kind": "CRASH", "msg": ""}
+        lines = r.stdout.strip().splitlines()
+        if not lines:
+            b = {"ok": False, "kind": "CRASH", "msg": f"rc={r.returncode} empty stdout", "_rc": r.returncode}
+        else:
+            try:
+                b = json.loads(lines[-1])
+                if not isinstance(b, dict):
+                    raise ValueError("non-object JSON")
+            except (json.JSONDecodeError, ValueError):
+                b = {"ok": False, "kind": "CRASH", "msg": f"rc={r.returncode} bad json", "_rc": r.returncode}
+            else:
+                b["_rc"] = r.returncode
+        kind = b.get("kind", "")
+        msg = b.get("msg", "")
+        kind_short = kind.removeprefix("Kind.") if isinstance(kind, str) else ""
+        if b.get("_rc") not in VALID_CLI_RCS or not isinstance(kind, str) or kind_short in INFRA_KINDS:
+            stats["infra_fail"] += 1
+            wrong.append((rel, "INFRA_FAIL", v["codes"], f"rc={b.get('_rc')} {kind_short}: {msg}"))
+            continue
         if v["ok"] and b.get("ok"):
             stats["both_ok"] += 1
         elif v["ok"] and not b.get("ok"):
-            if rel in expected_diffs:
+            exp_entry = expected_diffs.get(rel)
+            if exp_entry is not None and kind_short == exp_entry.get("kind"):
                 stats["known_strictness_diff"] += 1
             else:
                 stats["unexpected_strictness_diff"] += 1
-                unexpected_strict.append((rel, b.get("kind"), b.get("msg", "")[:80]))
-            strict_diffs.append((rel, b.get("kind"), b.get("msg", "")[:80]))
+                unexpected_strict.append((rel, kind_short, msg[:80]))
+            strict_diffs.append((rel, kind_short, msg[:80]))
         elif not v["ok"] and b.get("ok"):
             stats["false_accept"] += 1
             wrong.append((rel, "FALSE_ACCEPT", v["codes"], b))
         else:
-            kind = b.get("kind", "")
-            msg = b.get("msg", "")
-            kind_short = kind.replace("Kind.", "")
             matched = False
             any_mapped = False
             for code in v["codes"]:
@@ -421,6 +475,7 @@ def main() -> None:
         or bool(vdiffs)
         or bool(nidem)
         or cstats.get("empty", 0) > 0
+        or cstats.get("infra_fail", 0) > 0
         or cstats.get("false_accept", 0) > 0
         or cstats.get("wrong_reason_fail", 0) > 0
         or cstats.get("unexpected_strictness_diff", 0) > 0

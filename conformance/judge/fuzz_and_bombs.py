@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-VALID_RCS = {0, 1, 2, 3}
+VALID_RCS = {0, 1, 3}
 
 SAMPLE_SEED_RELS = [
     "Duck/glTF-Binary/Duck.glb",
@@ -229,19 +229,19 @@ def run_bombs(blood_cli: str):
     with tempfile.TemporaryDirectory() as tmp:
         bombs = []
         b1 = b'{"asset":{"version":"2.0"},"nodes":[' + b",".join([b"{}"] * 100001) + b"]}"
-        bombs.append(("100001_nodes", ".gltf", b1, False))
+        bombs.append(("100001_nodes", ".gltf", b1, False, "LimitExceeded"))
         b2 = b'{"asset":{"version":"2.0"},"extras":' + b'{"a":' * 65 + b"1" + b"}" * 65 + b"}"
-        bombs.append(("65_nested_json", ".gltf", b2, False))
+        bombs.append(("65_nested_json", ".gltf", b2, False, "LimitExceeded"))
         n = 5000
         nodes = [{"children": [i + 1]} for i in range(n - 1)] + [{}]
         doc3 = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes, "skins": [{"joints": list(range(n))}]}
-        bombs.append(("skin_chain_5000", ".gltf", json.dumps(doc3).encode(), True))
+        bombs.append(("skin_chain_5000", ".gltf", json.dumps(doc3).encode(), True, None))
         zbuf = os.path.join(tmp, "z40m.bin")
         with open(zbuf, "wb") as f:
             f.seek(40 * 1024 * 1024 - 1)
             f.write(b"\x00")
         doc4 = {"asset": {"version": "2.0"}, "buffers": [{"uri": "z40m.bin", "byteLength": 40 * 1024 * 1024} for _ in range(10)]}
-        bombs.append(("cumul_400mb_buffers", ".gltf", json.dumps(doc4).encode(), False))
+        bombs.append(("cumul_400mb_buffers", ".gltf", json.dumps(doc4).encode(), False, "LimitExceeded"))
         doc5 = {
             "asset": {"version": "2.0"},
             "buffers": [{"byteLength": 16}],
@@ -249,16 +249,16 @@ def run_bombs(blood_cli: str):
             "accessors": [{"bufferView": 0, "componentType": 5126, "count": 2**60, "type": "VEC3",
                            "sparse": {"count": 2**60, "indices": {"bufferView": 0, "componentType": 5125}, "values": {"bufferView": 0}}}],
         }
-        bombs.append(("huge_count_2p60", ".gltf", json.dumps(doc5).encode(), False))
+        bombs.append(("huge_count_2p60", ".gltf", json.dumps(doc5).encode(), False, "BufferOverflow"))
         b6 = b'{"asset":{"version":"2.0"},"buffers":[{"byteLength":10,"uri":"data:application/octet-stream;base64,' + b"!" * (1024 * 1024) + b'"}]}'
-        bombs.append(("1mb_bad_base64_uri", ".gltf", b6, False))
+        bombs.append(("1mb_bad_base64_uri", ".gltf", b6, False, "InvalidBase64"))
         chunks = b"".join(struct.pack("<II", 0, 0x54584554) for _ in range(100001))
         js7 = pad4(b'{"asset":{"version":"2.0"}}', b" ")
         total7 = 12 + 8 + len(js7) + len(chunks)
         b7 = struct.pack("<III", 0x46546C67, 2, total7) + struct.pack("<II", len(js7), 0x4E4F534A) + js7 + chunks
-        bombs.append(("100001_glb_chunks", ".glb", b7, False))
+        bombs.append(("100001_glb_chunks", ".glb", b7, False, "LimitExceeded"))
 
-        for name, ext, data, expect_ok in bombs:
+        for name, ext, data, expect_ok, expect_kind in bombs:
             p = os.path.join(tmp, f"{name}{ext}")
             with open(p, "wb") as f:
                 f.write(data)
@@ -266,9 +266,19 @@ def run_bombs(blood_cli: str):
             try:
                 r = subprocess.run([blood_cli, p], capture_output=True, text=True, timeout=15.0)
                 dt = (time.perf_counter() - t0) * 1000.0
-                line = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "{}"
+                lines = r.stdout.strip().splitlines()
+                line = lines[-1] if lines else "{}"
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    parsed = None
+                raw_kind = parsed.get("kind") if isinstance(parsed, dict) else None
+                kind_ok_type = isinstance(raw_kind, str)
+                kind_short = raw_kind.removeprefix("Kind.") if kind_ok_type else ""
                 ok = r.returncode == 0
-                status = "PASS" if (r.returncode in VALID_RCS and ok == expect_ok) else "FAIL"
+                ok_json = isinstance(parsed, dict) and (parsed.get("ok") is expect_ok)
+                kind_ok = kind_ok_type and ((expect_kind is None) or (kind_short == expect_kind))
+                status = "PASS" if (ok_json and r.returncode in VALID_RCS and ok == expect_ok and kind_ok) else "FAIL"
                 print(f"  {status:4s} {name:24s} rc={r.returncode} time={dt:7.1f} ms  out={line[:100]}")
                 results.append((name, status, r.returncode, round(dt, 1), line[:140]))
             except subprocess.TimeoutExpired:
