@@ -29,6 +29,8 @@ pub struct InspectSummary {
     pub extensions_required: Vec<str>
 }
 
+// Note: gltf.resolve_all_buffers_with validates URIs lexically via gltf.sanitize_relative_uri;
+// filesystem symlinks beneath `base` are not resolved here.
 layer FsLoader(base: str): gltf.ResourceLoader needs { std.sys.Fs } {
     fn load(uri: str) -> Vec<u8> fails { gltf.Error } {
         let full = std.path.join(base, uri)
@@ -56,12 +58,18 @@ priv fn count_triangles(doc: gltf.Document) -> (u64, u64) {
             if p.draco is .Some(_) {
                 draco_prims += 1
             }
-            if p.mode == .Triangles {
-                if p.indices is .Some(ia) && ia < doc.accessors.len() {
-                    tris += doc.accessors[ia].count / 3
-                } else if gltf.primitive_attribute(p, "POSITION") is .Some(pa) && pa < doc.accessors.len() {
-                    tris += doc.accessors[pa].count / 3
-                }
+            let elem_count: u64 = if p.indices is .Some(ia) && ia < doc.accessors.len() {
+                doc.accessors[ia].count
+            } else if gltf.primitive_attribute(p, "POSITION") is .Some(pa) && pa < doc.accessors.len() {
+                doc.accessors[pa].count
+            } else {
+                0
+            }
+            match p.mode {
+                .Triangles => tris += elem_count / 3,
+                .TriangleStrip => if elem_count >= 3 { tris += elem_count - 2 },
+                .TriangleFan => if elem_count >= 3 { tris += elem_count - 2 },
+                _ => {},
             }
         }
     }
