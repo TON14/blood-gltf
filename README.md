@@ -1,8 +1,8 @@
 # gltf
 
-Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`) with built-in pure-Blood meshopt decoding (`TON14/blood-meshopt`), verified differentially against official Khronos conformance suites (**975** official files total) and C++ `zeux/meshoptimizer v1.3`.
+Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`) with built-in pure-Blood meshopt (`TON14/blood-meshopt`) and Draco (`TON14/blood-draco`) decoding, verified differentially against official Khronos conformance suites (**975** official files total), C++ `zeux/meshoptimizer v1.3`, and all **18** official Khronos Draco sample assets.
 
-## Conformance & Verification (`v0.6.0`)
+## Conformance & Verification (`v0.7.0`)
 
 | Check | Result |
 |---|---|
@@ -11,13 +11,15 @@ Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`
 | `KhronosGroup/glTF-Sample-Assets` (**all 157 models**, all 16 variants + 24 bundled) | **377 / 377 PASS (0 FAIL)** |
 | Lossless round-trip (`encode_document` / `encode_glb_with_chunks`) → `gltf-validator` + structural digest diff | **377 / 377 PASS (0 semantic diffs)** |
 | `glTF-Meshopt*` end-to-end decompression (`resolve_all_buffers_with` vs `zeux/meshoptimizer v1.3`) | **86 / 86 bufferViews byte-exact** |
+| `KHR_draco_mesh_compression` (`glTF-Sample-Assets`, all **18** Draco models incl. `ABeautifulGame.glb`, `CarConcept.gltf`, `MorphPrimitivesTest.gltf`) | **18 / 18 PASS** (`validate_with_limits`, `validate_buffers`, `encode_document`, zero Draco remnants) |
 | `KhronosGroup/glTF-Validator` `test/base` (263 cases) | **258 / 263 PASS** *(0 false accepts; 5 documented strictness diffs below)* |
 | `KhronosGroup/glTF-Validator` `test/ext` (16 typed `KHR_*`, 89 cases) | **86 / 89 PASS** *(0 false accepts; 3 documented strictness diffs below)* |
 | `KhronosGroup/glTF-Validator` `test/ext` (other 6 exts incl. `KHR_animation_pointer`, 30 cases) | **29 / 30 PASS** *(0 false accepts; 1 documented strictness diff below)* |
-| `blood test` (unit, Khronos, extensions, meshopt E2E, `KHR_animation_pointer`, mutation round-trip, `validate_buffers`, adversarial, property) | **55 / 55 PASS** (0 fail / skip / refuse) |
+| `blood test` (unit, Khronos, extensions, meshopt E2E, Draco E2E & negative controls, `KHR_animation_pointer`, mutation round-trip, `validate_buffers`, adversarial, property) | **64 / 64 PASS** (0 fail / skip / refuse) |
 | `blood test -k "property" --seeds 1000` | **1000 / 1000 PASS** |
 | `blood check` & `blood lint` (`{"lexicon": true}`) | **0 errors, 0 findings** |
-| `wasm32-wasip1 --opt z` (`parse` + `resolve_all_buffers` + `world_matrices` + `encode_document` + `sample_vec3`) | **547,909 B (535.1 KB) raw / 159,909 B (156.2 KB) gzip** |
+| `wasm32-unknown-unknown --emit cdylib --opt z` (`parse` + `resolve_all_buffers_and_draco` + `validate_with_limits` + `validate_buffers` + `encode_document`) | **756,790 B (739.1 KiB), 0 imports** |
+| `wasm32-wasip1 --opt z` (`v0.6.0` baseline: `parse` + `resolve_all_buffers` + `world_matrices` + `encode_document` + `sample_vec3`) | **547,909 B (535.1 KB) raw / 159,909 B (156.2 KB) gzip** |
 
 ### Documented Strictness Differences vs `gltf-validator 2.0.0-dev.3.10` (9 of 382 cases, 0 false accepts)
 
@@ -37,7 +39,7 @@ All 9 remaining diffs are cases where `blood-gltf` **rejects** inputs that `gltf
 ## Install
 
 ```sh
-blood pkg add github:TON14/blood-gltf@v0.6.0
+blood pkg add github:TON14/blood-gltf@v0.7.0
 ```
 
 ## Quick Start
@@ -78,8 +80,10 @@ let w = gltf.sample_weights(times, weights, .Step, target_count, t_sec)?
 ## Supported Khronos 2.0 Extensions
 
 - **Typed parse + validation + mutation re-encoding (17):** `KHR_texture_transform` (+ `texture_transform_mat3`), `KHR_lights_punctual`, `KHR_node_visibility`, `KHR_mesh_quantization`, `KHR_animation_pointer`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_materials_ior`, `KHR_materials_dispersion`, `KHR_materials_clearcoat`, `KHR_materials_sheen`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_iridescence`, `KHR_materials_anisotropy`, `KHR_materials_variants`.
-- **Built-in pure-Blood decoding (via `TON14/blood-meshopt@v0.1.0`):** `KHR_meshopt_compression` & `EXT_meshopt_compression` (+ `is_meshopt_fallback_buffer`, `decompress_meshopt_buffers`; `resolve_all_buffers` and `resolve_all_buffers_with` decompress fallback buffers transparently, while `validate_buffers` continues skipping `bv.meshopt` bounds because lossy filters may shift `min`/`max`).
-- **Metadata + hook points (pure Blood, no bundled C/C++ codecs):** `KHR_draco_mesh_compression`, `KHR_texture_basisu` (KTX2).
+- **Built-in pure-Blood decoding:**
+  - `KHR_meshopt_compression` & `EXT_meshopt_compression` (via `TON14/blood-meshopt@v0.1.0`): `is_meshopt_fallback_buffer`, `decompress_meshopt_buffers`; `resolve_all_buffers` and `resolve_all_buffers_with` decompress fallback buffers transparently, while `validate_buffers` continues skipping `bv.meshopt` bounds because lossy filters may shift `min`/`max`.
+  - `KHR_draco_mesh_compression` (via `TON14/blood-draco@v0.1.0`): `decompress_draco_meshes`, `resolve_all_buffers_and_draco`, `resolve_all_buffers_and_draco_with` decode each unique Draco `bufferView` once into an appended 4-byte-aligned buffer, widen `u8`/`u16` indices past primitive-restart sentinels, recompute `min`/`max`, enforce strict accessor/ownership/type checks, and strip `KHR_draco_mesh_compression` while preserving sibling extensions.
+- **Metadata + hook points (pure Blood, no bundled C/C++ codecs):** `KHR_texture_basisu` (KTX2).
 - **Unknown extensions & `extras`:** Preserved verbatim via validated raw JSON across core structs (including `TextureInfo`, `NormalTextureInfo`, `OcclusionTextureInfo`, `AnimationChannel`, and `AnimationChannelTarget`), with recursive duplicate-key validation (depth-bounded at 64).
 
 ## Capabilities & Safety
@@ -92,7 +96,7 @@ let w = gltf.sample_weights(times, weights, .Step, target_count, t_sec)?
 
 - `types.blood`, `extensions.blood` — data model, typed `KHR_*` extensions, `is_meshopt_fallback_buffer`
 - `glb.blood` — GLB 2.0 container parser/encoder (§4.4.3)
-- `data_uri.blood`, `resource.blood` — RFC 2397 `data:` URIs & `service ResourceLoader`
+- `data_uri.blood`, `resource.blood`, `draco_decode.blood` — RFC 2397 `data:` URIs, `service ResourceLoader`, and pure-Blood `KHR_draco_mesh_compression` decoding
 - `parse/{parse,sections,validate}.blood` — strict JSON parser, `ExtSlot` placement & authoritative `validate_with_limits`
 - `validate_buffers.blood` — buffer-level & image container validator (`validate_buffers`, `validate_image_bytes`)
 - `accessor.blood` — deduplicated single- & multi-buffer typed readers (`scalar`, `vec2/3/4`, `mat2/3/4`, `joints`, `indices`, `sparse`, normalized ints, `accessor_tight_elem_size`)

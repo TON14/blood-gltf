@@ -1,6 +1,14 @@
 Lock {
   deps: [
     LockedDep {
+      name: "draco"
+      url: "https://github.com/TON14/blood-draco.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "bc91064ad0cef875e50118e96dac64fad3e75dd8"
+      hash: "blake3:eb5ffdb66aa8b75f3f412023105ed283e62573e77724515a7aaeeea14c282a26"
+    }
+    LockedDep {
       name: "meshopt"
       url: "https://github.com/TON14/blood-meshopt.git"
       version: "0.1.0"

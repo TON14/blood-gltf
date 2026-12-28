@@ -1,0 +1,790 @@
+namespace gltf
+
+// Pure-Blood KHR_draco_mesh_compression decoder wired to `blood-draco`.
+// Materializes each unique Draco bufferView strictly once into a single appended
+// buffer (one tightly packed, 4-byte-aligned BufferView per attribute and per index
+// componentType) and strips KHR_draco_mesh_compression while preserving sibling extensions.
+
+@derive(Copy)
+priv struct CachedDracoAttr {
+    unique_id: u32
+    bv_idx: u64
+    data_type: u8
+    num_components: u8
+    normalized: bool
+    byte_stride: u32
+}
+
+@derive(Copy, Eq)
+priv struct CachedDracoIdx {
+    component_type: ComponentType
+    bv_idx: u64
+}
+
+priv struct CachedDracoBv {
+    src_bv_idx: u64
+    num_faces: u32
+    num_points: u32
+    max_idx: u32
+    idx_bvs: Vec<CachedDracoIdx>
+    attrs: Vec<CachedDracoAttr>
+}
+
+priv fn map_draco_error(err: draco.Error, bv_idx: u64) -> Error {
+    let msg = err.message
+    let kind: Error.Kind = if msg.contains("limit")
+        || msg.contains("exceeds max")
+        || msg.contains("exceeds limit")
+        || msg.contains("working memory")
+    {
+        .LimitExceeded
+    } else if msg.contains("exceeds remaining")
+        || msg.contains("truncated")
+        || msg.contains("unexpected EOF")
+    {
+        .Truncated
+    } else {
+        .InvalidValue
+    }
+    Error.new(kind, "draco decode failed: ${msg}", bv_idx)
+}
+
+priv fn map_draco_data_type(dt: u8, acc_idx: u64) -> ComponentType fails { Error } {
+    if dt == draco.DT_INT8 {
+        .Byte
+    } else if dt == draco.DT_UINT8 {
+        .UnsignedByte
+    } else if dt == draco.DT_INT16 {
+        .Short
+    } else if dt == draco.DT_UINT16 {
+        .UnsignedShort
+    } else if dt == draco.DT_UINT32 {
+        .UnsignedInt
+    } else if dt == draco.DT_FLOAT32 {
+        .Float
+    } else if dt == draco.DT_INT32 {
+        fail Error.new(.TypeMismatch, "Draco DT_INT32 attribute is not supported in glTF 2.0", acc_idx)
+    } else {
+        fail Error.new(.TypeMismatch, "unsupported Draco attribute data type ${dt}", acc_idx)
+    }
+}
+
+priv fn make_draco_limits(limits: Limits, rem_bytes: u64) -> draco.Limits {
+    let max_faces_u64 = limits.max_indices / 3
+    let max_faces = if max_faces_u64 > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        max_faces_u64.to_u32()
+    }
+    let max_points = if limits.max_indices > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        limits.max_indices.to_u32()
+    }
+    draco.Limits {
+        max_faces,
+        max_points,
+        max_attributes: 64,
+        max_symbols: 32_000_000,
+        max_output_bytes: rem_bytes,
+    }
+}
+
+priv fn widened_index_type(req_ct: ComponentType, max_idx: u32, acc_idx: u64) -> ComponentType fails { Error } {
+    if max_idx == std.u32.MAX {
+        fail Error.new(.PrimitiveRestart, "Draco index reaches u32 primitive restart sentinel", acc_idx)
+    }
+    match req_ct {
+        .UnsignedByte => {
+            if max_idx < 255u32 {
+                .UnsignedByte
+            } else if max_idx < 65535u32 {
+                .UnsignedShort
+            } else {
+                .UnsignedInt
+            }
+        },
+        .UnsignedShort => {
+            if max_idx < 65535u32 {
+                .UnsignedShort
+            } else {
+                .UnsignedInt
+            }
+        },
+        .UnsignedInt => .UnsignedInt,
+        _ => fail Error.new(.TypeMismatch, "primitive.indices accessor must be u8, u16, or u32", acc_idx),
+    }
+}
+
+priv fn pad_decoded_buf_4(mut decoded_buf: Vec<u8>, mut cum_bytes: u64, limits: Limits, ctx: u64) fails { Error } {
+    let rem = decoded_buf.len() % 4
+    if rem == 0 {
+        return
+    }
+    let pad = 4 - rem
+    cum_bytes = check_cum_buffer_bytes(cum_bytes, pad, limits, ctx)?
+    for _ in 0..pad {
+        decoded_buf.push(0u8)
+    }
+}
+
+priv fn push_index_le(mut out: Vec<u8>, val: u32, ct: ComponentType) {
+    match ct {
+        .UnsignedByte => out.push((val & 0xFFu32).to_u8()),
+        .UnsignedShort => {
+            out.push((val & 0xFFu32).to_u8())
+            out.push(((val >> 8) & 0xFFu32).to_u8())
+        },
+        _ => {
+            out.push((val & 0xFFu32).to_u8())
+            out.push(((val >> 8) & 0xFFu32).to_u8())
+            out.push(((val >> 16) & 0xFFu32).to_u8())
+            out.push(((val >> 24) & 0xFFu32).to_u8())
+        },
+    }
+}
+
+priv fn read_index_le(bytes: [u8], at: u64, ct: ComponentType) -> u32 {
+    match ct {
+        .UnsignedByte => bytes[at].to_u32(),
+        .UnsignedShort => read_u16_le(bytes, at).to_u32(),
+        _ => read_u32_le(bytes, at),
+    }
+}
+
+priv fn check_bv_limit(doc: Document, limits: Limits, ctx: u64) fails { Error } {
+    if doc.buffer_views.len() >= limits.max_items {
+        fail Error.new(.LimitExceeded, "bufferViews count exceeds max_items while decoding Draco", ctx)
+    }
+}
+
+priv fn recompute_minmax(bytes: [u8], byte_offset: u64, count: u64, comp_count: u64, ct: ComponentType, acc_idx: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let comp_size = ct.byte_size()
+    let stride = comp_count * comp_size
+    let mins: Vec<f64> = Vec.filled<f64>(comp_count, 0.0)
+    let maxs: Vec<f64> = Vec.filled<f64>(comp_count, 0.0)
+    let check_float = ct == .Float
+    for i in 0..count {
+        let base = byte_offset + i * stride
+        for c in 0..comp_count {
+            let v = read_component_raw_f64(bytes, base + c * comp_size, ct)
+            if check_float && !is_finite_f64(v) {
+                fail Error.new(.InvalidValue, "Draco decoded float attribute contains non-finite value", acc_idx)
+            }
+            if i == 0 {
+                mins[c] = v
+                maxs[c] = v
+            } else {
+                if v < mins[c] { mins[c] = v }
+                if v > maxs[c] { maxs[c] = v }
+            }
+        }
+    }
+    (mins, maxs)
+}
+
+priv fn contains_u32(xs: [u32], val: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val { return true }
+    }
+    false
+}
+
+priv fn find_cached_bv(cache: [CachedDracoBv], src_bv_idx: u64) -> Option<u64> {
+    for i in 0..cache.len() {
+        if cache[i].src_bv_idx == src_bv_idx {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_cached_attr(attrs: [CachedDracoAttr], unique_id: u32) -> Option<u64> {
+    for i in 0..attrs.len() {
+        if attrs[i].unique_id == unique_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_cached_idx(idx_bvs: [CachedDracoIdx], ct: ComponentType) -> Option<u64> {
+    for i in 0..idx_bvs.len() {
+        if idx_bvs[i].component_type == ct {
+            return .Some(idx_bvs[i].bv_idx)
+        }
+    }
+    .None
+}
+
+priv fn find_attr_in_slice(attrs: [Attribute], semantic: str) -> Option<u64> {
+    for i in 0..attrs.len() {
+        if attrs[i].semantic == semantic {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn strip_ext_name(list: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list[i] != name {
+            out.push(list[i].clone())
+        }
+    }
+    out
+}
+
+priv fn ensure_index_bv_for_type(
+    mut cached: CachedDracoBv,
+    target_ct: ComponentType,
+    mut doc: Document,
+    mut decoded_buf: Vec<u8>,
+    new_buf_idx: u64,
+    mut cum_bytes: u64,
+    limits: Limits,
+    acc_idx: u64,
+) -> u64 fails { Error } {
+    if find_cached_idx(cached.idx_bvs.view_of(), target_ct) is .Some(bv_idx) {
+        return bv_idx
+    }
+    if cached.idx_bvs.len() == 0 {
+        fail Error.new(.InvalidValue, "internal error: missing cached Draco index bufferView", acc_idx)
+    }
+    let src_entry = cached.idx_bvs[0]
+    let src_bv = doc.buffer_views[src_entry.bv_idx]
+    let src_ct = src_entry.component_type
+    let src_cs = src_ct.byte_size()
+    let dst_cs = target_ct.byte_size()
+    let idx_count = cached.num_faces.to_u64() * 3
+    let .Some(new_len) = checked_mul(idx_count, dst_cs) else {
+        fail Error.new(.BufferOverflow, "Draco repacked index buffer length overflows u64", acc_idx)
+    }
+    pad_decoded_buf_4(mut decoded_buf, mut cum_bytes, limits, cached.src_bv_idx)?
+    cum_bytes = check_cum_buffer_bytes(cum_bytes, new_len, limits, cached.src_bv_idx)?
+    check_bv_limit(doc, limits, cached.src_bv_idx)?
+    let dst_off = decoded_buf.len()
+    let src_off = src_bv.byte_offset
+    for k in 0..idx_count {
+        let v = read_index_le(decoded_buf.view_of(), src_off + k * src_cs, src_ct)
+        push_index_le(mut decoded_buf, v, target_ct)
+    }
+    let new_bv_idx = doc.buffer_views.len()
+    doc.buffer_views.push(BufferView {
+        name: .None,
+        buffer: new_buf_idx,
+        byte_offset: dst_off,
+        byte_length: new_len,
+        byte_stride: .None,
+        target: .Some(34963),
+        meshopt: .None,
+        extensions_json: .None,
+        extras_json: .None,
+    })
+    cached.idx_bvs.push(CachedDracoIdx {
+        component_type: target_ct,
+        bv_idx: new_bv_idx,
+    })
+    new_bv_idx
+}
+
+// Decode every primitive declaring KHR_draco_mesh_compression via pure-Blood `blood-draco`.
+// Leaves non-Draco documents completely unchanged.
+pub fn decompress_draco_meshes(move doc: Document, move buffers: Vec<Vec<u8>>, limits: Limits) -> (Document, Vec<Vec<u8>>) fails { Error } {
+    if buffers.len() != doc.buffers.len() {
+        fail Error.new(.LengthMismatch, "buffers length does not match doc.buffers length", buffers.len())
+    }
+    let has_draco = false
+    for mi in 0..doc.meshes.len() {
+        let prims = doc.meshes[mi].primitives.view_of()
+        for pi in 0..prims.len() {
+            if prims[pi].draco is .Some(_) {
+                has_draco = true
+                break
+            }
+        }
+        if has_draco { break }
+    }
+    if !has_draco {
+        return (doc, buffers)
+    }
+
+    let cum_bytes: u64 = 0
+    for i in 0..buffers.len() {
+        cum_bytes = check_cum_buffer_bytes(cum_bytes, buffers[i].len(), limits, i)?
+    }
+    if doc.buffers.len() >= limits.max_items {
+        fail Error.new(.LimitExceeded, "buffers count exceeds max_items while decoding Draco", doc.buffers.len())
+    }
+
+    let n_bvs = doc.buffer_views.len()
+    let n_accs = doc.accessors.len()
+    let bv_needs_indices: Vec<bool> = Vec.filled<bool>(n_bvs, false)
+    let bv_first_idx_ct: Vec<Option<ComponentType>> = Vec.filled<Option<ComponentType>>(n_bvs, .None)
+    let bv_needed_uids: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_bvs)
+    for _ in 0..n_bvs {
+        bv_needed_uids.push([])
+    }
+    let acc_non_draco: Vec<bool> = Vec.filled<bool>(n_accs, false)
+
+    // Pre-scan ownership and per-bufferView requirements across the entire document.
+    for mi in 0..doc.meshes.len() {
+        let prims = doc.meshes[mi].primitives.view_of()
+        for pi in 0..prims.len() {
+            let p = prims[pi]
+            if p.draco is .Some(dr) {
+                if dr.buffer_view >= n_bvs {
+                    fail Error.new(.OutOfBounds, "KHR_draco_mesh_compression bufferView out of bounds", dr.buffer_view)
+                }
+                if p.attributes.len() == 0 {
+                    fail Error.new(.InvalidValue, "Draco primitive.attributes must be non-empty", dr.buffer_view)
+                }
+                if dr.attributes.len() == 0 {
+                    fail Error.new(.InvalidValue, "KHR_draco_mesh_compression.attributes must be non-empty", dr.buffer_view)
+                }
+                let .Some(ia) = p.indices else {
+                    fail Error.new(.MissingField, "KHR_draco_mesh_compression primitive must specify indices", dr.buffer_view)
+                }
+                if ia >= n_accs {
+                    fail Error.new(.OutOfBounds, "Draco primitive.indices accessor out of bounds", ia)
+                }
+                bv_needs_indices[dr.buffer_view] = true
+                if bv_first_idx_ct[dr.buffer_view] is .None {
+                    bv_first_idx_ct[dr.buffer_view] = .Some(doc.accessors[ia].component_type)
+                }
+                for ai in 0..p.attributes.len() {
+                    let pa = p.attributes[ai]
+                    if pa.accessor >= n_accs {
+                        fail Error.new(.OutOfBounds, "Draco primitive attribute accessor out of bounds", pa.accessor)
+                    }
+                    if find_attr_in_slice(dr.attributes.view_of(), pa.semantic) is .None {
+                        acc_non_draco[pa.accessor] = true
+                    }
+                }
+                for di in 0..dr.attributes.len() {
+                    let uid_u64 = dr.attributes[di].accessor
+                    if uid_u64 > std.u32.MAX.to_u64() {
+                        fail Error.new(.InvalidValue, "Draco attribute unique_id exceeds u32", uid_u64)
+                    }
+                    let uid = uid_u64.to_u32()
+                    if !contains_u32(bv_needed_uids[dr.buffer_view].view_of(), uid) {
+                        bv_needed_uids[dr.buffer_view].push(uid)
+                    }
+                }
+            } else {
+                if p.indices is .Some(ia) && ia < n_accs {
+                    acc_non_draco[ia] = true
+                }
+                for ai in 0..p.attributes.len() {
+                    let acc_idx = p.attributes[ai].accessor
+                    if acc_idx < n_accs {
+                        acc_non_draco[acc_idx] = true
+                    }
+                }
+            }
+            for ti in 0..p.targets.len() {
+                let tattrs = p.targets[ti].view_of()
+                for k in 0..tattrs.len() {
+                    let tacc_idx = tattrs[k].accessor
+                    if tacc_idx < n_accs {
+                        acc_non_draco[tacc_idx] = true
+                    }
+                }
+            }
+        }
+    }
+    for si in 0..doc.skins.len() {
+        if doc.skins[si].inverse_bind_matrices is .Some(ibm) && ibm < n_accs {
+            acc_non_draco[ibm] = true
+        }
+    }
+    for ai in 0..doc.animations.len() {
+        let samplers = doc.animations[ai].samplers.view_of()
+        for si in 0..samplers.len() {
+            if samplers[si].input < n_accs {
+                acc_non_draco[samplers[si].input] = true
+            }
+            if samplers[si].output < n_accs {
+                acc_non_draco[samplers[si].output] = true
+            }
+        }
+    }
+
+    let new_buf_idx = buffers.len()
+    let decoded_buf: Vec<u8> = []
+    let cache: Vec<CachedDracoBv> = []
+    let acc_owner_bv: Vec<Option<u64>> = Vec.filled<Option<u64>>(n_accs, .None)
+    let acc_owner_role: Vec<u8> = Vec.filled<u8>(n_accs, 0u8)
+    let acc_owner_uid: Vec<u32> = Vec.filled<u32>(n_accs, 0u32)
+    let draco_managed: Vec<str> = ["KHR_draco_mesh_compression"]
+    let no_entries: Vec<ExtEntry> = []
+
+    for mi in 0..doc.meshes.len() {
+        for pi in 0..doc.meshes[mi].primitives.len() {
+            let src_bv_idx: u64 = match doc.meshes[mi].primitives[pi].draco {
+                .Some(dr) => dr.buffer_view,
+                .None => continue,
+            }
+            if doc.meshes[mi].primitives[pi].mode != .Triangles {
+                fail Error.new(.InvalidValue, "KHR_draco_mesh_compression requires TRIANGLES primitive mode", src_bv_idx)
+            }
+
+            // Copy primitive Draco mapping so we can mutate `doc` without overlapping borrows.
+            let dr_attrs: Vec<Attribute> = []
+            if doc.meshes[mi].primitives[pi].draco is .Some(dr) {
+                for di in 0..dr.attributes.len() {
+                    let da = dr.attributes[di]
+                    for prev in 0..di {
+                        if dr.attributes[prev].semantic == da.semantic {
+                            fail Error.new(.DuplicateKey, "duplicate attribute semantic in KHR_draco_mesh_compression", src_bv_idx)
+                        }
+                        if dr.attributes[prev].accessor == da.accessor {
+                            fail Error.new(.InvalidValue, "duplicate Draco attribute unique_id in KHR_draco_mesh_compression", src_bv_idx)
+                        }
+                    }
+                    if find_attr_in_slice(doc.meshes[mi].primitives[pi].attributes.view_of(), da.semantic) is .None {
+                        fail Error.new(.InvalidValue, "Draco attribute semantic missing from primitive.attributes", src_bv_idx)
+                    }
+                    dr_attrs.push(Attribute { semantic: da.semantic.clone(), accessor: da.accessor })
+                }
+            }
+
+            // Verify no duplicate semantics in primitive.attributes.
+            let pa_len = doc.meshes[mi].primitives[pi].attributes.len()
+            for ai in 0..pa_len {
+                let sem = doc.meshes[mi].primitives[pi].attributes[ai].semantic
+                for prev in 0..ai {
+                    if doc.meshes[mi].primitives[pi].attributes[prev].semantic == sem {
+                        fail Error.new(.DuplicateKey, "duplicate attribute semantic in primitive", src_bv_idx)
+                    }
+                }
+            }
+
+            // Decode each unique Draco bufferView strictly once.
+            let cidx: u64 = match find_cached_bv(cache.view_of(), src_bv_idx) {
+                .Some(existing) => existing,
+                .None => {
+                    let encoded = buffer_view_bytes_in(doc, buffers.view_of(), src_bv_idx)?
+                    let rem_bytes = limits.max_bin_bytes - cum_bytes
+                    let dr_limits = make_draco_limits(limits, rem_bytes)
+                    let mesh = draco.decode_mesh(encoded, dr_limits) catch {
+                        e => fail map_draco_error(e, src_bv_idx),
+                    }
+                    if mesh.num_faces == 0 || mesh.num_points == 0 {
+                        fail Error.new(.InvalidValue, "Draco decoded mesh must have non-zero faces and points", src_bv_idx)
+                    }
+                    let .Some(idx_count) = checked_mul(mesh.num_faces.to_u64(), 3) else {
+                        fail Error.new(.BufferOverflow, "Draco index count overflows u64", src_bv_idx)
+                    }
+                    if idx_count != mesh.indices.len() {
+                        fail Error.new(.InvalidValue, "Draco decoded index count does not equal num_faces * 3", src_bv_idx)
+                    }
+                    if idx_count > limits.max_indices {
+                        fail Error.new(.LimitExceeded, "Draco decoded index count exceeds max_indices", src_bv_idx)
+                    }
+                    let max_idx: u32 = 0u32
+                    for k in 0..mesh.indices.len() {
+                        let v = mesh.indices[k]
+                        if v >= mesh.num_points {
+                            fail Error.new(.OutOfBounds, "Draco decoded triangle index >= num_points", src_bv_idx)
+                        }
+                        if v > max_idx {
+                            max_idx = v
+                        }
+                    }
+
+                    let idx_bvs: Vec<CachedDracoIdx> = []
+                    if bv_needs_indices[src_bv_idx] {
+                        let first_ct = bv_first_idx_ct[src_bv_idx] ?? .UnsignedInt
+                        let target_ct = widened_index_type(first_ct, max_idx, src_bv_idx)?
+                        let .Some(idx_len) = checked_mul(idx_count, target_ct.byte_size()) else {
+                            fail Error.new(.BufferOverflow, "Draco index buffer size overflows u64", src_bv_idx)
+                        }
+                        pad_decoded_buf_4(mut decoded_buf, mut cum_bytes, limits, src_bv_idx)?
+                        cum_bytes = check_cum_buffer_bytes(cum_bytes, idx_len, limits, src_bv_idx)?
+                        check_bv_limit(doc, limits, src_bv_idx)?
+                        let off = decoded_buf.len()
+                        for k in 0..mesh.indices.len() {
+                            push_index_le(mut decoded_buf, mesh.indices[k], target_ct)
+                        }
+                        let idx_bv_idx = doc.buffer_views.len()
+                        doc.buffer_views.push(BufferView {
+                            name: .None,
+                            buffer: new_buf_idx,
+                            byte_offset: off,
+                            byte_length: idx_len,
+                            byte_stride: .None,
+                            target: .Some(34963),
+                            meshopt: .None,
+                            extensions_json: .None,
+                            extras_json: .None,
+                        })
+                        idx_bvs.push(CachedDracoIdx {
+                            component_type: target_ct,
+                            bv_idx: idx_bv_idx,
+                        })
+                    }
+
+                    let cached_attrs: Vec<CachedDracoAttr> = []
+                    for ai in 0..mesh.attributes.len() {
+                        let attr = mesh.attributes[ai]
+                        if !contains_u32(bv_needed_uids[src_bv_idx].view_of(), attr.unique_id) {
+                            continue
+                        }
+                        if find_cached_attr(cached_attrs.view_of(), attr.unique_id) is .Some(_) {
+                            fail Error.new(.DuplicateKey, "duplicate Draco attribute unique_id ${attr.unique_id} in decoded mesh", src_bv_idx)
+                        }
+                        let .Some(expected_bytes) = checked_mul(mesh.num_points.to_u64(), attr.byte_stride.to_u64()) else {
+                            fail Error.new(.BufferOverflow, "Draco attribute byte size overflows u64", src_bv_idx)
+                        }
+                        if attr.byte_stride == 0 || expected_bytes == 0 || attr.data.len() != expected_bytes {
+                            fail Error.new(.InvalidValue, "Draco attribute data length does not equal num_points * byte_stride", src_bv_idx)
+                        }
+                        pad_decoded_buf_4(mut decoded_buf, mut cum_bytes, limits, src_bv_idx)?
+                        cum_bytes = check_cum_buffer_bytes(cum_bytes, attr.data.len(), limits, src_bv_idx)?
+                        check_bv_limit(doc, limits, src_bv_idx)?
+                        let off = decoded_buf.len()
+                        for k in 0..attr.data.len() {
+                            decoded_buf.push(attr.data[k])
+                        }
+                        let attr_bv_idx = doc.buffer_views.len()
+                        doc.buffer_views.push(BufferView {
+                            name: .None,
+                            buffer: new_buf_idx,
+                            byte_offset: off,
+                            byte_length: attr.data.len(),
+                            byte_stride: .None,
+                            target: .Some(34962),
+                            meshopt: .None,
+                            extensions_json: .None,
+                            extras_json: .None,
+                        })
+                        cached_attrs.push(CachedDracoAttr {
+                            unique_id: attr.unique_id,
+                            bv_idx: attr_bv_idx,
+                            data_type: attr.data_type,
+                            num_components: attr.num_components,
+                            normalized: attr.normalized,
+                            byte_stride: attr.byte_stride,
+                        })
+                    }
+
+                    let num_faces = mesh.num_faces
+                    let num_points = mesh.num_points
+                    let new_cidx = cache.len()
+                    cache.push(CachedDracoBv {
+                        src_bv_idx,
+                        num_faces,
+                        num_points,
+                        max_idx,
+                        idx_bvs,
+                        attrs: cached_attrs,
+                    })
+                    new_cidx
+                },
+            }
+
+            let num_faces_u64 = cache[cidx].num_faces.to_u64()
+            let num_points_u64 = cache[cidx].num_points.to_u64()
+            let max_idx_u32 = cache[cidx].max_idx
+
+            // Verify extra uncompressed attributes on this primitive match decoded num_points.
+            for ai in 0..pa_len {
+                let pa = doc.meshes[mi].primitives[pi].attributes[ai]
+                if find_attr_in_slice(dr_attrs.view_of(), pa.semantic) is .None {
+                    if doc.accessors[pa.accessor].count != num_points_u64 {
+                        fail Error.new(.InvalidValue, "uncompressed attribute accessor count does not match Draco num_points", pa.accessor)
+                    }
+                }
+            }
+
+            // Verify morph target accessor counts match decoded num_points; leave targets untouched.
+            for ti in 0..doc.meshes[mi].primitives[pi].targets.len() {
+                let tattrs = doc.meshes[mi].primitives[pi].targets[ti].view_of()
+                for k in 0..tattrs.len() {
+                    let tacc_idx = tattrs[k].accessor
+                    if tacc_idx >= n_accs {
+                        fail Error.new(.OutOfBounds, "morph target attribute accessor out of bounds", tacc_idx)
+                    }
+                    if doc.accessors[tacc_idx].count != num_points_u64 {
+                        fail Error.new(.InvalidValue, "morph target accessor count does not match Draco num_points", tacc_idx)
+                    }
+                }
+            }
+
+            // Bind index accessor.
+            if doc.meshes[mi].primitives[pi].indices is .Some(idx_acc) {
+                if acc_non_draco[idx_acc] {
+                    fail Error.new(.InvalidValue, "Draco index accessor collides with non-Draco reference", idx_acc)
+                }
+                if acc_owner_bv[idx_acc] is .Some(owner) {
+                    if owner != src_bv_idx || acc_owner_role[idx_acc] != 1u8 {
+                        fail Error.new(.InvalidValue, "Draco index accessor shared across distinct bufferViews or roles", idx_acc)
+                    }
+                } else {
+                    if doc.accessors[idx_acc].sparse is .Some(_) {
+                        fail Error.new(.InvalidValue, "Draco index accessor cannot be sparse", idx_acc)
+                    }
+                    if doc.accessors[idx_acc].buffer_view is .Some(_) {
+                        fail Error.new(.InvalidValue, "Draco index accessor must not already specify bufferView", idx_acc)
+                    }
+                    if doc.accessors[idx_acc].byte_offset != 0 {
+                        fail Error.new(.InvalidValue, "Draco index accessor byteOffset must be 0", idx_acc)
+                    }
+                    if doc.accessors[idx_acc].accessor_type != .Scalar {
+                        fail Error.new(.TypeMismatch, "primitive.indices accessor must be SCALAR", idx_acc)
+                    }
+                    let req_ct = doc.accessors[idx_acc].component_type
+                    let target_ct = widened_index_type(req_ct, max_idx_u32, idx_acc)?
+                    let idx_bv_idx = ensure_index_bv_for_type(
+                        mut cache[cidx],
+                        target_ct,
+                        mut doc,
+                        mut decoded_buf,
+                        new_buf_idx,
+                        mut cum_bytes,
+                        limits,
+                        idx_acc,
+                    )?
+                    let idx_count = num_faces_u64 * 3
+                    let had_minmax = doc.accessors[idx_acc].min.len() > 0 || doc.accessors[idx_acc].max.len() > 0
+                    doc.accessors[idx_acc].buffer_view = .Some(idx_bv_idx)
+                    doc.accessors[idx_acc].byte_offset = 0
+                    doc.accessors[idx_acc].component_type = target_ct
+                    doc.accessors[idx_acc].count = idx_count
+                    if had_minmax {
+                        let bv_off = doc.buffer_views[idx_bv_idx].byte_offset
+                        let (mins, maxs) = recompute_minmax(decoded_buf.view_of(), bv_off, idx_count, 1, target_ct, idx_acc)?
+                        doc.accessors[idx_acc].min = mins
+                        doc.accessors[idx_acc].max = maxs
+                    }
+                    acc_owner_bv[idx_acc] = .Some(src_bv_idx)
+                    acc_owner_role[idx_acc] = 1u8
+                }
+            }
+
+            // Bind vertex attributes mapped by KHR_draco_mesh_compression.
+            for di in 0..dr_attrs.len() {
+                let da = dr_attrs[di]
+                let uid = da.accessor.to_u32()
+                let .Some(pa_pos) = find_attr_in_slice(doc.meshes[mi].primitives[pi].attributes.view_of(), da.semantic) else {
+                    fail Error.new(.InvalidValue, "Draco attribute semantic missing from primitive.attributes", src_bv_idx)
+                }
+                let acc_idx = doc.meshes[mi].primitives[pi].attributes[pa_pos].accessor
+                if acc_non_draco[acc_idx] {
+                    fail Error.new(.InvalidValue, "Draco attribute accessor collides with non-Draco reference", acc_idx)
+                }
+                let .Some(cattr_pos) = find_cached_attr(cache[cidx].attrs.view_of(), uid) else {
+                    fail Error.new(.InvalidValue, "Draco decoded mesh missing mapped attribute unique_id ${uid}", acc_idx)
+                }
+                if acc_owner_bv[acc_idx] is .Some(owner) {
+                    if owner != src_bv_idx || acc_owner_role[acc_idx] != 2u8 || acc_owner_uid[acc_idx] != uid {
+                        fail Error.new(.InvalidValue, "Draco attribute accessor shared across distinct bufferViews or attributes", acc_idx)
+                    }
+                    if da.semantic == "POSITION"
+                        && (doc.accessors[acc_idx].min.len() == 0 || doc.accessors[acc_idx].max.len() == 0)
+                    {
+                        let ca_bv = cache[cidx].attrs[cattr_pos].bv_idx
+                        let acc_ct = doc.accessors[acc_idx].component_type
+                        let acc_nc = doc.accessors[acc_idx].accessor_type.component_count()
+                        let bv_off = doc.buffer_views[ca_bv].byte_offset
+                        let (mins, maxs) = recompute_minmax(decoded_buf.view_of(), bv_off, num_points_u64, acc_nc, acc_ct, acc_idx)?
+                        doc.accessors[acc_idx].min = mins
+                        doc.accessors[acc_idx].max = maxs
+                    }
+                } else {
+                    if doc.accessors[acc_idx].sparse is .Some(_) {
+                        fail Error.new(.InvalidValue, "Draco attribute accessor cannot be sparse", acc_idx)
+                    }
+                    if doc.accessors[acc_idx].buffer_view is .Some(_) {
+                        fail Error.new(.InvalidValue, "Draco attribute accessor must not already specify bufferView", acc_idx)
+                    }
+                    if doc.accessors[acc_idx].byte_offset != 0 {
+                        fail Error.new(.InvalidValue, "Draco attribute accessor byteOffset must be 0", acc_idx)
+                    }
+                    let ca_bv = cache[cidx].attrs[cattr_pos].bv_idx
+                    let ca_dt = cache[cidx].attrs[cattr_pos].data_type
+                    let ca_nc = cache[cidx].attrs[cattr_pos].num_components
+                    let ca_norm = cache[cidx].attrs[cattr_pos].normalized
+                    let ca_stride = cache[cidx].attrs[cattr_pos].byte_stride
+                    let mapped_ct = map_draco_data_type(ca_dt, acc_idx)?
+                    let acc_ct = doc.accessors[acc_idx].component_type
+                    let acc_type = doc.accessors[acc_idx].accessor_type
+                    let acc_nc = acc_type.component_count()
+                    let acc_norm = doc.accessors[acc_idx].normalized
+                    let comp_size = acc_ct.byte_size()
+                    if (acc_type == .Mat2 && comp_size == 1) || (acc_type == .Mat3 && comp_size <= 2) {
+                        fail Error.new(.InvalidValue, "Draco does not support padded MAT2/MAT3 column alignment (§3.6.2.4)", acc_idx)
+                    }
+                    if mapped_ct != acc_ct {
+                        fail Error.new(.TypeMismatch, "Draco attribute dataType does not match accessor componentType", acc_idx)
+                    }
+                    if ca_nc.to_u64() != acc_nc {
+                        fail Error.new(.TypeMismatch, "Draco attribute num_components does not match accessor type", acc_idx)
+                    }
+                    if ca_norm != acc_norm {
+                        fail Error.new(.TypeMismatch, "Draco attribute normalized flag does not match accessor.normalized", acc_idx)
+                    }
+                    let expected_stride = acc_ct.byte_size() * acc_nc
+                    if ca_stride.to_u64() != expected_stride {
+                        fail Error.new(.TypeMismatch, "Draco attribute byte_stride does not match tightly packed accessor element size", acc_idx)
+                    }
+                    let need_minmax = da.semantic == "POSITION"
+                        || doc.accessors[acc_idx].min.len() > 0
+                        || doc.accessors[acc_idx].max.len() > 0
+                    doc.accessors[acc_idx].buffer_view = .Some(ca_bv)
+                    doc.accessors[acc_idx].byte_offset = 0
+                    doc.accessors[acc_idx].count = num_points_u64
+                    if need_minmax {
+                        let bv_off = doc.buffer_views[ca_bv].byte_offset
+                        let (mins, maxs) = recompute_minmax(decoded_buf.view_of(), bv_off, num_points_u64, acc_nc, acc_ct, acc_idx)?
+                        doc.accessors[acc_idx].min = mins
+                        doc.accessors[acc_idx].max = maxs
+                    }
+                    acc_owner_bv[acc_idx] = .Some(src_bv_idx)
+                    acc_owner_role[acc_idx] = 2u8
+                    acc_owner_uid[acc_idx] = uid
+                }
+            }
+
+            // Strip KHR_draco_mesh_compression from this primitive while keeping sibling extensions intact.
+            let stripped = merge_extensions_json(
+                doc.meshes[mi].primitives[pi].extensions_json,
+                draco_managed.view_of(),
+                no_entries.view_of(),
+            )?
+            doc.meshes[mi].primitives[pi].draco = .None
+            doc.meshes[mi].primitives[pi].extensions_json = stripped
+        }
+    }
+
+    doc.extensions_used = strip_ext_name(doc.extensions_used.view_of(), "KHR_draco_mesh_compression")
+    doc.extensions_required = strip_ext_name(doc.extensions_required.view_of(), "KHR_draco_mesh_compression")
+
+    if decoded_buf.len() > 0 {
+        doc.buffers.push(Buffer {
+            name: .None,
+            byte_length: decoded_buf.len(),
+            uri: .None,
+            extensions_json: .None,
+            extras_json: .None,
+        })
+        buffers.push(move decoded_buf)
+    }
+
+    (doc, buffers)
+}
+
+// Resolve all buffers (GLB BIN, data: URIs, meshopt) and decompress all Draco primitives.
+pub fn resolve_all_buffers_and_draco(move doc: Document, glb_bin: [u8], limits: Limits) -> (Document, Vec<Vec<u8>>) fails { Error } {
+    let buffers = resolve_all_buffers(doc, glb_bin, limits)?
+    decompress_draco_meshes(move doc, move buffers, limits)?
+}
+
+// Resolve all buffers via ResourceLoader (GLB BIN, data: URIs, external URIs, meshopt)
+// and decompress all Draco primitives.
+pub fn resolve_all_buffers_and_draco_with(move doc: Document, glb_bin: [u8], limits: Limits) -> (Document, Vec<Vec<u8>>) needs { ResourceLoader } fails { Error } {
+    let buffers = resolve_all_buffers_with(doc, glb_bin, limits)?
+    decompress_draco_meshes(move doc, move buffers, limits)?
+}
