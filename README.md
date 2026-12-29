@@ -3,6 +3,7 @@
 [![CI](https://github.com/TON14/blood-gltf/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-gltf/actions/workflows/ci.yml)
 [![Conformance](https://github.com/TON14/blood-gltf/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-gltf/actions/workflows/conformance.yml)
 [![Benchmarks](https://github.com/TON14/blood-gltf/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/TON14/blood-gltf/actions/workflows/benchmarks.yml)
+[![BloodPkg](https://bloodpkg.org/badge/ton14/blood-gltf.svg)](https://bloodpkg.org/pkg/ton14/blood-gltf/)
 
 Pure-Blood, zero-FFI, zero-`unsafe` **glTF 2.0 / GLB** library (`namespace gltf`, `caps: []`, `0` WASM imports) with built-in pure-Blood meshopt (`TON14/blood-meshopt`) and Draco (`TON14/blood-draco`) decoding, verified differentially against official Khronos conformance suites (**975** official files total), C `cgltf` numeric extraction, `numpy` Appendix C math, and all **18** official Khronos Draco sample assets.
 
